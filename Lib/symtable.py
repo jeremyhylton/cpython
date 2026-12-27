@@ -59,7 +59,24 @@ class SymbolTableType(StrEnum):
     INLINED_COMPREHENSION = "inlined comprehension"
 
 
+_OPTIMIZED_TYPES = frozenset({
+    _symtable.TYPE_FUNCTION,
+    _symtable.TYPE_ANNOTATION,
+    _symtable.TYPE_TYPE_ALIAS,
+    _symtable.TYPE_TYPE_PARAMETERS,
+    _symtable.TYPE_TYPE_VARIABLE,
+    _symtable.TYPE_INLINED_COMPREHENSION,
+})
+
+
 class SymbolTable:
+
+    # Default values for instance variables
+    __locals = None
+    __frees = None
+    __globals = None
+    __nonlocals = None
+    __cells = None
 
     def __init__(self, raw_table, filename):
         self._table = raw_table
@@ -72,7 +89,7 @@ class SymbolTable:
         else:
             kind = "%s " % self.__class__.__name__
 
-        if self._table.name == "top":
+        if self._table.type == _symtable.TYPE_MODULE:
             return "<{0}SymbolTable for module {1}>".format(kind, self._filename)
         else:
             return "<{0}SymbolTable for {1} in {2}>".format(kind,
@@ -127,7 +144,7 @@ class SymbolTable:
         """Return *True* if the locals in the table
         are optimizable.
         """
-        return bool(self._table.type == _symtable.TYPE_FUNCTION)
+        return self._table.type in _OPTIMIZED_TYPES
 
     def is_nested(self):
         """Return *True* if the block is a nested class
@@ -153,7 +170,7 @@ class SymbolTable:
         if sym is None:
             flags = self._table.symbols[name]
             namespaces = self.__check_children(name)
-            module_scope = (self._table.name == "top")
+            module_scope = (self._table.type == _symtable.TYPE_MODULE)
             inlined = (self._table.type == _symtable.TYPE_INLINED_COMPREHENSION)
             sym = self._symbols[name] = Symbol(name, flags, namespaces,
                                                module_scope=module_scope,
@@ -165,6 +182,57 @@ class SymbolTable:
         names in the table.
         """
         return [self.lookup(ident) for ident in self.get_identifiers()]
+
+    def _idents_matching(self, test_func):
+        return tuple(ident for ident in self.get_identifiers()
+                     if test_func(self._table.symbols[ident]))
+
+    def get_locals(self):
+        """Return a tuple of locals in the table.
+        """
+        if self.__locals is None:
+            locs = (LOCAL, CELL)
+            if self._table.type == _symtable.TYPE_MODULE:
+                test = lambda x: _get_scope(x) in locs or (x & DEF_BOUND)
+            else:
+                test = lambda x: _get_scope(x) in locs
+            self.__locals = self._idents_matching(test)
+        return self.__locals
+
+    def get_globals(self):
+        """Return a tuple of globals in the table.
+        """
+        if self.__globals is None:
+            glob = (GLOBAL_IMPLICIT, GLOBAL_EXPLICIT)
+            if self._table.type == _symtable.TYPE_MODULE:
+                test = lambda x: _get_scope(x) in glob or (x & DEF_BOUND)
+            else:
+                test = lambda x: _get_scope(x) in glob
+            self.__globals = self._idents_matching(test)
+        return self.__globals
+
+    def get_nonlocals(self):
+        """Return a tuple of nonlocals in the table.
+        """
+        if self.__nonlocals is None:
+            self.__nonlocals = self._idents_matching(lambda x: x & DEF_NONLOCAL)
+        return self.__nonlocals
+
+    def get_frees(self):
+        """Return a tuple of free variables in the table.
+        """
+        if self.__frees is None:
+            is_free = lambda x: _get_scope(x) == FREE
+            self.__frees = self._idents_matching(is_free)
+        return self.__frees
+
+    def get_cells(self):
+        """Return a tuple of cell variables in the table.
+        """
+        if self.__cells is None:
+            is_cell = lambda x: _get_scope(x) == CELL
+            self.__cells = self._idents_matching(is_cell)
+        return self.__cells
 
     def __check_children(self, name):
         return [_newSymbolTable(st, self._filename)
@@ -186,63 +254,13 @@ class Function(SymbolTable):
 
     # Default values for instance variables
     __params = None
-    __locals = None
-    __frees = None
-    __globals = None
-    __nonlocals = None
-    __cells = None
-
-    def __idents_matching(self, test_func):
-        return tuple(ident for ident in self.get_identifiers()
-                     if test_func(self._table.symbols[ident]))
 
     def get_parameters(self):
         """Return a tuple of parameters to the function.
         """
         if self.__params is None:
-            self.__params = self.__idents_matching(lambda x:x & DEF_PARAM)
+            self.__params = self._idents_matching(lambda x: x & DEF_PARAM)
         return self.__params
-
-    def get_locals(self):
-        """Return a tuple of locals in the function.
-        """
-        if self.__locals is None:
-            locs = (LOCAL, CELL)
-            test = lambda x: _get_scope(x) in locs
-            self.__locals = self.__idents_matching(test)
-        return self.__locals
-
-    def get_globals(self):
-        """Return a tuple of globals in the function.
-        """
-        if self.__globals is None:
-            glob = (GLOBAL_IMPLICIT, GLOBAL_EXPLICIT)
-            test = lambda x: _get_scope(x) in glob
-            self.__globals = self.__idents_matching(test)
-        return self.__globals
-
-    def get_nonlocals(self):
-        """Return a tuple of nonlocals in the function.
-        """
-        if self.__nonlocals is None:
-            self.__nonlocals = self.__idents_matching(lambda x:x & DEF_NONLOCAL)
-        return self.__nonlocals
-
-    def get_frees(self):
-        """Return a tuple of free variables in the function.
-        """
-        if self.__frees is None:
-            is_free = lambda x: _get_scope(x) == FREE
-            self.__frees = self.__idents_matching(is_free)
-        return self.__frees
-
-    def get_cells(self):
-        """Return a tuple of cell variables in the function.
-        """
-        if self.__cells is None:
-            is_cell = lambda x: _get_scope(x) == CELL
-            self.__cells = self.__idents_matching(is_cell)
-        return self.__cells
 
 
 class Class(SymbolTable):
@@ -262,7 +280,9 @@ class Symbol:
 
     def __repr__(self):
         flags_str = '|'.join(self._flags_str())
-        return f'<symbol {self.__name!r}: {self._scope_str()}, {flags_str}>'
+        if flags_str:
+            return f'<symbol {self.__name!r}: {self._scope_str()}, {flags_str}>'
+        return f'<symbol {self.__name!r}: {self._scope_str()}>'
 
     def _scope_str(self):
         return _scopes_value_to_name.get(self.__scope) or str(self.__scope)

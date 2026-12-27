@@ -230,8 +230,28 @@ class SymtableTest(unittest.TestCase):
 
     def test_optimized(self):
         self.assertFalse(self.top.is_optimized())
+        self.assertFalse(self.Mine.is_optimized())
+        self.assertFalse(self.GenericMine_inner.is_optimized())
 
         self.assertTrue(self.spam.is_optimized())
+        self.assertTrue(self.Alias.is_optimized())
+        self.assertTrue(self.GenericAlias.is_optimized())
+        self.assertTrue(self.GenericAlias_inner.is_optimized())
+        self.assertTrue(self.generic_spam.is_optimized())
+        self.assertTrue(self.generic_spam_inner.is_optimized())
+        self.assertTrue(self.GenericMine.is_optimized())
+        self.assertTrue(self.T.is_optimized())
+        self.assertTrue(self.U.is_optimized())
+
+        ann_mod = symtable.symtable("x: int", "?", "exec")
+        ann = find_block(ann_mod, "__annotate__")
+        self.assertIs(ann.get_type(), symtable.SymbolTableType.ANNOTATION)
+        self.assertTrue(ann.is_optimized())
+
+        comp_mod = symtable.symtable("[x for x in [1]]", "?", "exec")
+        comp, = comp_mod.get_children()
+        self.assertIs(comp.get_type(), symtable.SymbolTableType.INLINED_COMPREHENSION)
+        self.assertTrue(comp.is_optimized())
 
     def test_nested(self):
         self.assertFalse(self.top.is_nested())
@@ -256,6 +276,61 @@ class SymtableTest(unittest.TestCase):
         self.assertEqual(sorted(func.get_globals()), ["bar", "glob", "some_assigned_global_var"])
         self.assertEqual(self.internal.get_frees(), ("x",))
         self.assertEqual(self.spam.get_cells(), ("some_var", "x",))
+
+    def test_scope_queries_parity(self):
+        # PEP 695 type parameters, type alias, and type variable scopes.
+        self.assertEqual(self.GenericAlias.get_cells(), ("T",))
+        self.assertEqual(self.GenericMine.get_cells(), (".type_params",))
+        self.assertEqual(sorted(self.GenericMine.get_locals()),
+                         [".generic_base", ".type_params", "T", "U"])
+        self.assertEqual(self.GenericAlias_inner.get_frees(), ("T",))
+        self.assertEqual(self.GenericAlias_inner.get_globals(), ("list",))
+        self.assertEqual(self.GenericAlias_inner.get_locals(), (".format",))
+        self.assertEqual(self.T.get_globals(), ("int",))
+        self.assertEqual(self.T.get_locals(), (".format",))
+
+        # PEP 649 annotation scope.
+        st_ann = symtable.symtable("class C[T]:\n    x: list[T]\n", "?", "exec")
+        tp = find_block(st_ann, "C")
+        cls = find_block(tp, "C")
+        ann = find_block(cls, "__annotate__")
+        self.assertEqual(sorted(ann.get_frees()), ["T", "__classdict__"])
+        self.assertEqual(ann.get_globals(), ("list",))
+        self.assertEqual(ann.get_locals(), (".format",))
+
+        # PEP 709 inlined comprehension scope.
+        st_comp = symtable.symtable(
+            "def outer():\n"
+            "    y = 1\n"
+            "    def inner():\n"
+            "        nonlocal y\n"
+            "        return [((lambda: x + y), g) for x in items]\n",
+            "?", "exec")
+        outer = find_block(st_comp, "outer")
+        inner = find_block(outer, "inner")
+        comp = find_block(inner, "<listcomp>")
+        self.assertEqual(comp.get_cells(), ("x",))
+        self.assertEqual(comp.get_locals(), ("x",))
+        self.assertEqual(comp.get_frees(), ("y",))
+        self.assertEqual(comp.get_globals(), ("g",))
+        self.assertEqual(comp.get_nonlocals(), ())
+        self.assertEqual(inner.get_globals(), ("items",))
+
+        # Module, class, and function tables agree with Symbol predicates.
+        for tbl in (self.top, self.Mine, self.spam, self.other_internal,
+                    self.GenericAlias_inner, ann, comp):
+            with self.subTest(table=tbl):
+                syms = tbl.get_symbols()
+                self.assertEqual(set(tbl.get_locals()),
+                                 {s.get_name() for s in syms if s.is_local()})
+                self.assertEqual(set(tbl.get_globals()),
+                                 {s.get_name() for s in syms if s.is_global()})
+                self.assertEqual(set(tbl.get_nonlocals()),
+                                 {s.get_name() for s in syms if s.is_nonlocal()})
+                self.assertEqual(set(tbl.get_frees()),
+                                 {s.get_name() for s in syms if s.is_free()})
+                self.assertEqual(set(tbl.get_cells()),
+                                 {s.get_name() for s in syms if s.is_cell()})
 
     def test_globals(self):
         self.assertTrue(self.spam.lookup("glob").is_global())
@@ -408,6 +483,34 @@ class SymtableTest(unittest.TestCase):
         self.assertEqual(str(self.top), "<SymbolTable for module ?>")
         self.assertEqual(str(self.spam), "<Function SymbolTable for spam in ?>")
 
+    def test_non_module_named_top(self):
+        st_func = symtable.symtable("def top():\n    x = 1\n", "?", "exec")
+        func_top = find_block(st_func, "top")
+        self.assertIs(func_top.get_type(), symtable.SymbolTableType.FUNCTION)
+        self.assertEqual(repr(func_top), "<Function SymbolTable for top in ?>")
+        sym_x = func_top.lookup("x")
+        self.assertTrue(sym_x.is_local())
+        self.assertFalse(sym_x.is_global())
+        self.assertEqual(func_top.get_locals(), ("x",))
+        self.assertEqual(func_top.get_globals(), ())
+
+        st_cls = symtable.symtable("class top:\n    y = 2\n", "?", "exec")
+        cls_top = find_block(st_cls, "top")
+        self.assertIs(cls_top.get_type(), symtable.SymbolTableType.CLASS)
+        self.assertEqual(repr(cls_top), "<Class SymbolTable for top in ?>")
+        sym_y = cls_top.lookup("y")
+        self.assertTrue(sym_y.is_local())
+        self.assertFalse(sym_y.is_global())
+        self.assertEqual(cls_top.get_locals(), ("y",))
+        self.assertEqual(cls_top.get_globals(), ())
+
+        st_alias = symtable.symtable("type top = int\n", "?", "exec")
+        alias_top = find_block(st_alias, "top")
+        self.assertIs(alias_top.get_type(), symtable.SymbolTableType.TYPE_ALIAS)
+        self.assertEqual(repr(alias_top), "<SymbolTable for top in ?>")
+        self.assertTrue(alias_top.lookup(".format").is_local())
+        self.assertFalse(alias_top.lookup(".format").is_global())
+
     def test_symbol_repr(self):
         self.assertEqual(repr(self.spam.lookup("glob")),
                          "<symbol 'glob': GLOBAL_IMPLICIT, USE>")
@@ -446,6 +549,22 @@ class SymtableTest(unittest.TestCase):
         class_A = func_f.get_children()[0]
         self.assertEqual(repr(class_A.lookup('x')),
                          "<symbol 'x': LOCAL, DEF_LOCAL|DEF_FREE_CLASS>")
+
+    def test_symbol_repr_passthrough_free(self):
+        st = symtable.symtable(
+            "def outer(x):\n"
+            "    def mid():\n"
+            "        def inner():\n"
+            "            return x\n",
+            "?", "exec")
+        outer = find_block(st, "outer")
+        mid = find_block(outer, "mid")
+        self.assertEqual(repr(mid.lookup("x")), "<symbol 'x': FREE>")
+
+        st_cls = symtable.symtable("class C[T]:\n    x: T\n", "?", "exec")
+        tp = find_block(st_cls, "C")
+        cls = find_block(tp, "C")
+        self.assertEqual(repr(cls.lookup("T")), "<symbol 'T': FREE>")
 
     def test_symbol_repr_lazy_imports(self):
         # See https://github.com/python/cpython/issues/160810.
