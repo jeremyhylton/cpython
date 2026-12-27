@@ -575,7 +575,11 @@ compute_localsplus_info(_PyCompile_CodeUnitMetadata *umd, int nlocalsplus,
                 kind |= CO_FAST_CELL;
             }
 
-            _Py_set_localsplus_info(offset, k, kind, names, kinds);
+            PyObject *display_name =
+                (offset == 0 && umd->u_slot0_display_name != NULL)
+                ? umd->u_slot0_display_name
+                : k;
+            _Py_set_localsplus_info(offset, display_name, kind, names, kinds);
         }
     }
     int nlocals = (int)PyDict_GET_SIZE(umd->u_varnames);

@@ -67,12 +67,10 @@ typedef struct _PyCompiler compiler;
 
 #define INSTR_SEQUENCE(C) _PyCompile_InstrSequence(C)
 #define FUTURE_FEATURES(C) _PyCompile_FutureFeatures(C)
-#define SYMTABLE(C) _PyCompile_Symtable(C)
-#define SYMTABLE_ENTRY(C) _PyCompile_SymtableEntry(C)
+#define CURRENT_SCOPE(C) _PyCompile_Scope(C)
+#define ANALYSIS(C) _PyCompile_GetAnalysis(C)
 #define OPTIMIZATION_LEVEL(C) _PyCompile_OptimizationLevel(C)
 #define IS_INTERACTIVE_TOP_LEVEL(C) _PyCompile_IsInteractiveTopLevel(C)
-#define SCOPE_TYPE(C) _PyCompile_ScopeType(C)
-#define QUALNAME(C) _PyCompile_Qualname(C)
 #define METADATA(C) _PyCompile_Metadata(C)
 
 typedef _PyInstruction instruction;
@@ -686,33 +684,24 @@ codegen_unwind_fblock_stack(compiler *c, location *ploc, location origin_loc,
 }
 
 static int
-codegen_enter_scope(compiler *c, identifier name, int scope_type,
-                    void *key, int lineno, PyObject *private,
-                    _PyCompile_CodeUnitMetadata *umd)
+codegen_enter_scope(compiler *c, const _PyCompile_ScopeInfo *scope, int lineno)
 {
-    RETURN_IF_ERROR(
-        _PyCompile_EnterScope(c, name, scope_type, key, lineno, private, umd));
-    RETURN_IF_ERROR_IN_SCOPE(c, _PyCompile_SetQualname(c));
+    RETURN_IF_ERROR(_PyCompile_EnterScope(c, scope, lineno));
     location loc = LOCATION(lineno, lineno, 0, 0);
-    if (scope_type == COMPILE_SCOPE_MODULE) {
+    if (scope->kind == _PY_SCOPE_MODULE) {
         loc.lineno = 0;
     }
     /* Add the generator prefix instructions. */
-
-    PySTEntryObject *ste = SYMTABLE_ENTRY(c);
-    if (ste->ste_coroutine || ste->ste_generator) {
+    if (scope->exec_flavor != _PY_EXEC_SYNC) {
         /* Note that RETURN_GENERATOR + POP_TOP have a net stack effect
          * of 0. This is because RETURN_GENERATOR pushes the generator
-         before returning. */
-        location loc = LOCATION(lineno, lineno, -1, -1);
-        ADDOP_IN_SCOPE(c, loc, RETURN_GENERATOR);
-        ADDOP_IN_SCOPE(c, loc, POP_TOP);
+         * before returning. */
+        location gen_loc = LOCATION(lineno, lineno, -1, -1);
+        ADDOP_IN_SCOPE(c, gen_loc, RETURN_GENERATOR);
+        ADDOP_IN_SCOPE(c, gen_loc, POP_TOP);
     }
 
     ADDOP_I_IN_SCOPE(c, loc, RESUME, RESUME_AT_FUNC_START);
-    if (scope_type == COMPILE_SCOPE_MODULE) {
-        ADDOP_IN_SCOPE(c, loc, ANNOTATIONS_PLACEHOLDER);
-    }
     return SUCCESS;
 }
 
@@ -725,8 +714,7 @@ codegen_emit_annotations_prologue(compiler *c, location loc)
         return ERROR;
     }
 
-    assert(!SYMTABLE_ENTRY(c)->ste_has_docstring);
-    _Py_DECLARE_STR(format, ".format");
+    assert(!CURRENT_SCOPE(c)->has_docstring);
     ADDOP_I(c, loc, LOAD_FAST, 0);
     ADDOP_LOAD_CONST_NEW(c, loc, value_with_fake_globals);
     ADDOP_I(c, loc, COMPARE_OP, (Py_GT << 5) | compare_masks[Py_GT]);
@@ -739,105 +727,56 @@ codegen_emit_annotations_prologue(compiler *c, location loc)
     return SUCCESS;
 }
 
-static int
-codegen_setup_annotations_scope(compiler *c, location loc,
-                                void *key, PyObject *name)
-{
-    _PyCompile_CodeUnitMetadata umd = {
-        .u_posonlyargcount = 1,
-    };
-    RETURN_IF_ERROR(
-        codegen_enter_scope(c, name, COMPILE_SCOPE_ANNOTATIONS,
-                            key, loc.lineno, NULL, &umd));
+typedef enum {
+    FUNC_BODY_STMT_SEQ,
+    FUNC_BODY_EXPR,
+    FUNC_BODY_ANNOT_ARGS,
+    FUNC_BODY_DEFERRED_ANNOTS,
+} FunctionLikeBodyKind;
 
-    RETURN_IF_ERROR_IN_SCOPE(c, codegen_emit_annotations_prologue(c, loc));
-    return SUCCESS;
-}
+typedef struct {
+    void *ast_ptr;
+    _PyCompile_ScopeSlot slot;
+    location loc;
+    location return_loc;
+    int firstlineno;
+    Py_ssize_t funcflags;
+    bool add_none;
+    bool emit_annot_prologue;
+    bool emit_return_value;
+    FunctionLikeBodyKind body_kind;
+    union {
+        asdl_stmt_seq *stmt_body;
+        struct {
+            expr_ty expr;
+            bool unpack_starred;
+        } expr_body;
+        struct {
+            arguments_ty args;
+            expr_ty returns;
+        } annot_args;
+        const _PyCompile_ScopeInfo *deferred_owner;
+    } u;
+} FunctionLikeSpec;
 
-static int
-codegen_rename_annotations_format_param(PyCodeObject *co)
-{
-    // We want the parameter to __annotate__ to be named "format" in the
-    // signature  shown by inspect.signature(), but we need to use a
-    // different name (.format) in the symtable; if the name
-    // "format" appears in the annotations, it doesn't get clobbered
-    // by this name.  This code is essentially:
-    // co->co_localsplusnames = ("format", *co->co_localsplusnames[1:])
-    const Py_ssize_t size = PyObject_Size(co->co_localsplusnames);
-    if (size == -1) {
-        return ERROR;
-    }
-    PyObject *new_names = PyTuple_New(size);
-    if (new_names == NULL) {
-        return ERROR;
-    }
-    PyTuple_SET_ITEM(new_names, 0, Py_NewRef(&_Py_ID(format)));
-    for (int i = 1; i < size; i++) {
-        PyObject *item = PyTuple_GetItem(co->co_localsplusnames, i);
-        if (item == NULL) {
-            Py_DECREF(new_names);
-            return ERROR;
-        }
-        Py_INCREF(item);
-        PyTuple_SET_ITEM(new_names, i, item);
-    }
-    Py_SETREF(co->co_localsplusnames, new_names);
-    return SUCCESS;
-}
-
-static int
-codegen_finish_annotations_scope(compiler *c, location loc)
-{
-    ADDOP_IN_SCOPE(c, loc, RETURN_VALUE);
-    PyCodeObject *co = _PyCompile_OptimizeAndAssemble(c, 1);
-    _PyCompile_ExitScope(c);
-    if (co == NULL) {
-        return ERROR;
-    }
-
-    if (codegen_rename_annotations_format_param(co) < 0) {
-        Py_DECREF(co);
-        return ERROR;
-    }
-
-    int ret = codegen_make_closure(c, loc, co, 0);
-    Py_DECREF(co);
-    RETURN_IF_ERROR(ret);
-    return SUCCESS;
-}
+static int codegen_emit_function_body(compiler *c, asdl_stmt_seq *body);
+static int codegen_annotations_in_scope(compiler *c, location loc, arguments_ty a,
+                                        expr_ty returns, Py_ssize_t *annotations_len);
 
 static int
 codegen_deferred_annotations_body(compiler *c, location loc,
-    PyObject *deferred_anno, PyObject *conditional_annotation_indices, int scope_type)
+                                  const _PyCompile_ScopeInfo *owner_scope)
 {
-    Py_ssize_t annotations_len = PyList_GET_SIZE(deferred_anno);
-
-    assert(PyList_CheckExact(conditional_annotation_indices));
-    assert(annotations_len == PyList_Size(conditional_annotation_indices));
-
     ADDOP_I(c, loc, BUILD_MAP, 0); // stack now contains <annos>
 
-    for (Py_ssize_t i = 0; i < annotations_len; i++) {
-        PyObject *ptr = PyList_GET_ITEM(deferred_anno, i);
-        stmt_ty st = (stmt_ty)PyLong_AsVoidPtr(ptr);
-        if (st == NULL) {
-            return ERROR;
-        }
-        PyObject *mangled = _PyCompile_Mangle(c, st->v.AnnAssign.target->v.Name.id);
-        if (!mangled) {
-            return ERROR;
-        }
-        // NOTE: ref of mangled can be leaked on ADDOP* and VISIT macros due to early returns
-        // fixing would require an overhaul of these macros
-
-        PyObject *cond_index = PyList_GET_ITEM(conditional_annotation_indices, i);
-        assert(PyLong_CheckExact(cond_index));
-        long idx = PyLong_AS_LONG(cond_index);
+    for (Py_ssize_t i = 0; i < owner_scope->n_deferred_annots; i++) {
+        const _PyCompile_DeferredAnnot *da = &owner_scope->deferred_annots[i];
+        stmt_ty st = da->ann_stmt;
         NEW_JUMP_TARGET_LABEL(c, not_set);
 
-        if (idx != -1) {
-            ADDOP_LOAD_CONST(c, LOC(st), cond_index);
-            if (scope_type == COMPILE_SCOPE_CLASS) {
+        if (da->cond_index >= 0) {
+            ADDOP_LOAD_CONST_NEW(c, LOC(st), PyLong_FromLong(da->cond_index));
+            if (owner_scope->kind == _PY_SCOPE_CLASS) {
                 ADDOP_NAME(
                     c, LOC(st), LOAD_DEREF, &_Py_ID(__conditional_annotations__), freevars);
             }
@@ -852,7 +791,7 @@ codegen_deferred_annotations_body(compiler *c, location loc,
 
         VISIT(c, expr, st->v.AnnAssign.annotation);
         ADDOP_I(c, LOC(st), COPY, 2);
-        ADDOP_LOAD_CONST_NEW(c, LOC(st), mangled);
+        ADDOP_LOAD_CONST(c, LOC(st), da->mangled_target);
         // stack now contains <annos> <name> <annos> <value>
         ADDOP(c, loc, STORE_SUBSCR);
         // stack now contains <annos>
@@ -863,60 +802,94 @@ codegen_deferred_annotations_body(compiler *c, location loc,
 }
 
 static int
-codegen_process_deferred_annotations(compiler *c, location loc)
+codegen_compile_function_like(compiler *c, const FunctionLikeSpec *spec)
 {
-    PyObject *deferred_anno = NULL;
-    PyObject *conditional_annotation_indices = NULL;
-    _PyCompile_DeferredAnnotations(c, &deferred_anno, &conditional_annotation_indices);
-    if (deferred_anno == NULL) {
-        assert(conditional_annotation_indices == NULL);
+    const _PyCompile_ScopeInfo *scope = _PyCompile_LookupScope(
+        ANALYSIS(c), spec->ast_ptr, spec->slot);
+    if (scope == NULL) {
+        return ERROR;
+    }
+    RETURN_IF_ERROR(codegen_enter_scope(c, scope, spec->firstlineno));
+
+    if (spec->emit_annot_prologue) {
+        RETURN_IF_ERROR_IN_SCOPE(c, codegen_emit_annotations_prologue(c, spec->loc));
+    }
+
+    int rc = SUCCESS;
+    switch (spec->body_kind) {
+    case FUNC_BODY_STMT_SEQ:
+        rc = codegen_emit_function_body(c, spec->u.stmt_body);
+        break;
+    case FUNC_BODY_EXPR:
+        if (spec->u.expr_body.unpack_starred &&
+            spec->u.expr_body.expr->kind == Starred_kind)
+        {
+            rc = codegen_visit_expr(c, spec->u.expr_body.expr->v.Starred.value);
+            if (rc >= 0) {
+                ADDOP_I_IN_SCOPE(c, spec->loc, UNPACK_SEQUENCE, (Py_ssize_t)1);
+            }
+        }
+        else {
+            rc = codegen_visit_expr(c, spec->u.expr_body.expr);
+        }
+        break;
+    case FUNC_BODY_ANNOT_ARGS: {
+        Py_ssize_t annotations_len = 0;
+        rc = codegen_annotations_in_scope(c, spec->loc,
+                                          spec->u.annot_args.args,
+                                          spec->u.annot_args.returns,
+                                          &annotations_len);
+        if (rc >= 0) {
+            ADDOP_I_IN_SCOPE(c, spec->loc, BUILD_MAP, annotations_len);
+        }
+        break;
+    }
+    case FUNC_BODY_DEFERRED_ANNOTS:
+        rc = codegen_deferred_annotations_body(c, spec->loc, spec->u.deferred_owner);
+        break;
+    }
+    RETURN_IF_ERROR_IN_SCOPE(c, rc);
+
+    if (spec->emit_return_value) {
+        ADDOP_IN_SCOPE(c, spec->return_loc, RETURN_VALUE);
+    }
+
+    PyCodeObject *co = _PyCompile_OptimizeAndAssemble(c, spec->add_none);
+    _PyCompile_ExitScope(c);
+    if (co == NULL) {
+        return ERROR;
+    }
+    int ret = codegen_make_closure(c, spec->loc, co, spec->funcflags);
+    Py_DECREF(co);
+    return ret;
+}
+
+static int
+codegen_process_deferred_annotations(compiler *c, location loc, void *ast_ptr)
+{
+    const _PyCompile_ScopeInfo *owner_scope = CURRENT_SCOPE(c);
+    if (owner_scope->n_deferred_annots == 0) {
         return SUCCESS;
     }
 
-    int scope_type = SCOPE_TYPE(c);
-    bool need_separate_block = scope_type == COMPILE_SCOPE_MODULE;
-    if (need_separate_block) {
-        if (_PyCompile_StartAnnotationSetup(c) == ERROR) {
-            goto error;
-        }
-    }
-
-    // It's possible that ste_annotations_block is set but
-    // u_deferred_annotations is not, because the former is still
-    // set if there are only non-simple annotations (i.e., annotations
-    // for attributes, subscripts, or parenthesized names). However, the
-    // reverse should not be possible.
-    PySTEntryObject *ste = SYMTABLE_ENTRY(c);
-    assert(ste->ste_annotation_block != NULL);
-    void *key = (void *)((uintptr_t)ste->ste_id + 1);
-    if (codegen_setup_annotations_scope(c, loc, key,
-                                        ste->ste_annotation_block->ste_name) < 0) {
-        goto error;
-    }
-    if (codegen_deferred_annotations_body(c, loc, deferred_anno,
-                                          conditional_annotation_indices, scope_type) < 0) {
-        _PyCompile_ExitScope(c);
-        goto error;
-    }
-
-    Py_DECREF(deferred_anno);
-    Py_DECREF(conditional_annotation_indices);
-
-    RETURN_IF_ERROR(codegen_finish_annotations_scope(c, loc));
-    RETURN_IF_ERROR(codegen_nameop(
+    FunctionLikeSpec spec = {
+        .ast_ptr = ast_ptr,
+        .slot = _PY_SLOT_ANNOTATE,
+        .loc = loc,
+        .return_loc = loc,
+        .firstlineno = loc.lineno,
+        .funcflags = 0,
+        .add_none = true,
+        .emit_annot_prologue = true,
+        .emit_return_value = true,
+        .body_kind = FUNC_BODY_DEFERRED_ANNOTS,
+        .u.deferred_owner = owner_scope,
+    };
+    RETURN_IF_ERROR(codegen_compile_function_like(c, &spec));
+    return codegen_nameop(
         c, loc,
-        ste->ste_type == ClassBlock ? &_Py_ID(__annotate_func__) : &_Py_ID(__annotate__),
-        Store));
-
-    if (need_separate_block) {
-        RETURN_IF_ERROR(_PyCompile_EndAnnotationSetup(c));
-    }
-
-    return SUCCESS;
-error:
-    Py_XDECREF(deferred_anno);
-    Py_XDECREF(conditional_annotation_indices);
-    return ERROR;
+        owner_scope->kind == _PY_SCOPE_CLASS ? &_Py_ID(__annotate_func__) : &_Py_ID(__annotate__),
+        Store);
 }
 
 /* Compile an expression */
@@ -933,7 +906,13 @@ _PyCodegen_Expression(compiler *c, expr_ty e)
 int
 _PyCodegen_Module(compiler *c, location loc, asdl_stmt_seq *stmts, bool is_interactive)
 {
-    if (SYMTABLE_ENTRY(c)->ste_has_conditional_annotations) {
+    const _PyCompile_ScopeInfo *mod_scope = CURRENT_SCOPE(c);
+    if (!is_interactive && !(FUTURE_FEATURES(c) & CO_FUTURE_ANNOTATIONS) &&
+        mod_scope->n_deferred_annots > 0 && !mod_scope->has_docstring)
+    {
+        RETURN_IF_ERROR(codegen_process_deferred_annotations(c, loc, mod_scope->ast_ptr));
+    }
+    if (mod_scope->has_conditional_annots) {
         ADDOP_I(c, loc, BUILD_SET, 0);
         ADDOP_N(c, loc, STORE_NAME, &_Py_ID(__conditional_annotations__), names);
     }
@@ -946,8 +925,8 @@ codegen_body(compiler *c, location loc, asdl_stmt_seq *stmts, bool is_interactiv
     /* If from __future__ import annotations is active,
      * every annotated class and module should have __annotations__.
      * Else __annotate__ is created when necessary. */
-    PySTEntryObject *ste = SYMTABLE_ENTRY(c);
-    if ((FUTURE_FEATURES(c) & CO_FUTURE_ANNOTATIONS) && ste->ste_annotations_used) {
+    const _PyCompile_ScopeInfo *si = CURRENT_SCOPE(c);
+    if ((FUTURE_FEATURES(c) & CO_FUTURE_ANNOTATIONS) && si->has_annotations) {
         ADDOP(c, loc, SETUP_ANNOTATIONS);
     }
     if (!asdl_seq_LEN(stmts)) {
@@ -955,7 +934,7 @@ codegen_body(compiler *c, location loc, asdl_stmt_seq *stmts, bool is_interactiv
     }
     Py_ssize_t first_instr = 0;
     if (!is_interactive) { /* A string literal on REPL prompt is not a docstring */
-        if (ste->ste_has_docstring) {
+        if (si->has_docstring) {
             PyObject *docstring = _PyAST_GetDocString(stmts);
             assert(docstring);
             first_instr = 1;
@@ -967,20 +946,26 @@ codegen_body(compiler *c, location loc, asdl_stmt_seq *stmts, bool is_interactiv
             }
             stmt_ty st = (stmt_ty)asdl_seq_GET(stmts, 0);
             assert(st->kind == Expr_kind);
-            location loc = LOC(st->v.Expr.value);
-            ADDOP_LOAD_CONST(c, loc, cleandoc);
+            location doc_loc = LOC(st->v.Expr.value);
+            ADDOP_LOAD_CONST(c, doc_loc, cleandoc);
             Py_DECREF(cleandoc);
             RETURN_IF_ERROR(codegen_nameop(c, NO_LOCATION, &_Py_ID(__doc__), Store));
         }
     }
+    /* Module __annotate__ is bound before the body executes (after docstring);
+     * class __annotate_func__ is emitted after the class body below. */
+    if (!(FUTURE_FEATURES(c) & CO_FUTURE_ANNOTATIONS) && si->n_deferred_annots > 0 &&
+        si->kind == _PY_SCOPE_MODULE && (is_interactive || si->has_docstring))
+    {
+        RETURN_IF_ERROR(codegen_process_deferred_annotations(c, loc, si->ast_ptr));
+    }
     for (Py_ssize_t i = first_instr; i < asdl_seq_LEN(stmts); i++) {
         VISIT(c, stmt, (stmt_ty)asdl_seq_GET(stmts, i));
     }
-    // If there are annotations and the future import is not on, we
-    // collect the annotations in a separate pass and generate an
-    // __annotate__ function. See PEP 649.
-    if (!(FUTURE_FEATURES(c) & CO_FUTURE_ANNOTATIONS)) {
-        RETURN_IF_ERROR(codegen_process_deferred_annotations(c, loc));
+    if (!(FUTURE_FEATURES(c) & CO_FUTURE_ANNOTATIONS) && si->n_deferred_annots > 0 &&
+        si->kind == _PY_SCOPE_CLASS)
+    {
+        RETURN_IF_ERROR(codegen_process_deferred_annotations(c, loc, si->ast_ptr));
     }
     return SUCCESS;
 }
@@ -988,10 +973,12 @@ codegen_body(compiler *c, location loc, asdl_stmt_seq *stmts, bool is_interactiv
 int
 _PyCodegen_EnterAnonymousScope(compiler* c, mod_ty mod)
 {
-    _Py_DECLARE_STR(anon_module, "<module>");
-    RETURN_IF_ERROR(
-        codegen_enter_scope(c, &_Py_STR(anon_module), COMPILE_SCOPE_MODULE,
-                            mod, 1, NULL, NULL));
+    const _PyCompile_ScopeInfo *root = _PyCompile_LookupScope(
+        ANALYSIS(c), (void *)mod, _PY_SLOT_PRIMARY);
+    if (root == NULL) {
+        return ERROR;
+    }
+    RETURN_IF_ERROR(codegen_enter_scope(c, root, 1));
     return SUCCESS;
 }
 
@@ -1187,34 +1174,35 @@ codegen_annotations_in_scope(compiler *c, location loc,
 
 static int
 codegen_function_annotations(compiler *c, location loc,
-                             arguments_ty args, expr_ty returns)
+                             stmt_ty func_stmt, arguments_ty args, expr_ty returns)
 {
     /* Push arg annotation names and values.
        The expressions are evaluated separately from the rest of the source code.
 
        Return -1 on error, or a combination of flags to add to the function.
        */
-    Py_ssize_t annotations_len = 0;
-
-    PySTEntryObject *ste;
-    RETURN_IF_ERROR(_PySymtable_LookupOptional(SYMTABLE(c), args, &ste));
-    assert(ste != NULL);
-
-    if (ste->ste_annotations_used) {
-        int err = codegen_setup_annotations_scope(c, loc, (void *)args, ste->ste_name);
-        Py_DECREF(ste);
-        RETURN_IF_ERROR(err);
-        RETURN_IF_ERROR_IN_SCOPE(
-            c, codegen_annotations_in_scope(c, loc, args, returns, &annotations_len)
-        );
-        ADDOP_I_IN_SCOPE(c, loc, BUILD_MAP, annotations_len);
-        RETURN_IF_ERROR(codegen_finish_annotations_scope(c, loc));
+    const _PyCompile_ScopeInfo *annot_scope = _PyCompile_LookupScope(
+        ANALYSIS(c), (void *)func_stmt, _PY_SLOT_ANNOTATE);
+    if (annot_scope == NULL) {
+        return ERROR;
+    }
+    if (annot_scope->has_annotations) {
+        FunctionLikeSpec spec = {
+            .ast_ptr = (void *)func_stmt,
+            .slot = _PY_SLOT_ANNOTATE,
+            .loc = loc,
+            .return_loc = loc,
+            .firstlineno = loc.lineno,
+            .funcflags = 0,
+            .add_none = true,
+            .emit_annot_prologue = true,
+            .emit_return_value = true,
+            .body_kind = FUNC_BODY_ANNOT_ARGS,
+            .u.annot_args = { .args = args, .returns = returns },
+        };
+        RETURN_IF_ERROR(codegen_compile_function_like(c, &spec));
         return MAKE_FUNCTION_ANNOTATE;
     }
-    else {
-        Py_DECREF(ste);
-    }
-
     return 0;
 }
 
@@ -1279,33 +1267,25 @@ codegen_wrap_in_stopiteration_handler(compiler *c)
 
 static int
 codegen_type_param_bound_or_default(compiler *c, expr_ty e,
-                                    identifier name, void *key,
+                                    type_param_ty tp, _PyCompile_ScopeSlot slot,
                                     bool allow_starred)
 {
     PyObject *defaults = PyTuple_Pack(1, _PyLong_GetOne());
     ADDOP_LOAD_CONST_NEW(c, LOC(e), defaults);
-    RETURN_IF_ERROR(codegen_setup_annotations_scope(c, LOC(e), key, name));
-    if (allow_starred && e->kind == Starred_kind) {
-        VISIT_IN_SCOPE(c, expr, e->v.Starred.value);
-        ADDOP_I_IN_SCOPE(c, LOC(e), UNPACK_SEQUENCE, (Py_ssize_t)1);
-    }
-    else {
-        VISIT_IN_SCOPE(c, expr, e);
-    }
-    ADDOP_IN_SCOPE(c, LOC(e), RETURN_VALUE);
-    PyCodeObject *co = _PyCompile_OptimizeAndAssemble(c, 1);
-    _PyCompile_ExitScope(c);
-    if (co == NULL) {
-        return ERROR;
-    }
-    if (codegen_rename_annotations_format_param(co) < 0) {
-        Py_DECREF(co);
-        return ERROR;
-    }
-    int ret = codegen_make_closure(c, LOC(e), co, MAKE_FUNCTION_DEFAULTS);
-    Py_DECREF(co);
-    RETURN_IF_ERROR(ret);
-    return SUCCESS;
+    FunctionLikeSpec spec = {
+        .ast_ptr = (void *)tp,
+        .slot = slot,
+        .loc = LOC(e),
+        .return_loc = LOC(e),
+        .firstlineno = LOC(e).lineno,
+        .funcflags = MAKE_FUNCTION_DEFAULTS,
+        .add_none = true,
+        .emit_annot_prologue = true,
+        .emit_return_value = true,
+        .body_kind = FUNC_BODY_EXPR,
+        .u.expr_body = { .expr = e, .unpack_starred = allow_starred },
+    };
+    return codegen_compile_function_like(c, &spec);
 }
 
 static int
@@ -1315,7 +1295,6 @@ codegen_type_params(compiler *c, asdl_type_param_seq *type_params)
         return SUCCESS;
     }
     Py_ssize_t n = asdl_seq_LEN(type_params);
-    bool seen_default = false;
 
     for (Py_ssize_t i = 0; i < n; i++) {
         type_param_ty typeparam = asdl_seq_GET(type_params, i);
@@ -1326,8 +1305,8 @@ codegen_type_params(compiler *c, asdl_type_param_seq *type_params)
             if (typeparam->v.TypeVar.bound) {
                 expr_ty bound = typeparam->v.TypeVar.bound;
                 RETURN_IF_ERROR(
-                    codegen_type_param_bound_or_default(c, bound, typeparam->v.TypeVar.name,
-                                                        (void *)typeparam, false));
+                    codegen_type_param_bound_or_default(c, bound, typeparam,
+                                                        _PY_SLOT_TYPEVAR_BOUND, false));
 
                 int intrinsic = bound->kind == Tuple_kind
                     ? INTRINSIC_TYPEVAR_WITH_CONSTRAINTS
@@ -1338,17 +1317,11 @@ codegen_type_params(compiler *c, asdl_type_param_seq *type_params)
                 ADDOP_I(c, loc, CALL_INTRINSIC_1, INTRINSIC_TYPEVAR);
             }
             if (typeparam->v.TypeVar.default_value) {
-                seen_default = true;
                 expr_ty default_ = typeparam->v.TypeVar.default_value;
                 RETURN_IF_ERROR(
-                    codegen_type_param_bound_or_default(c, default_, typeparam->v.TypeVar.name,
-                                                        (void *)((uintptr_t)typeparam + 1), false));
+                    codegen_type_param_bound_or_default(c, default_, typeparam,
+                                                        _PY_SLOT_TYPEVAR_DEFAULT, false));
                 ADDOP_I(c, loc, CALL_INTRINSIC_2, INTRINSIC_SET_TYPEPARAM_DEFAULT);
-            }
-            else if (seen_default) {
-                return _PyCompile_Error(c, loc, "non-default type parameter '%U' "
-                                        "follows default type parameter",
-                                        typeparam->v.TypeVar.name);
             }
             ADDOP_I(c, loc, COPY, 1);
             RETURN_IF_ERROR(codegen_nameop(c, loc, typeparam->v.TypeVar.name, Store));
@@ -1359,15 +1332,9 @@ codegen_type_params(compiler *c, asdl_type_param_seq *type_params)
             if (typeparam->v.TypeVarTuple.default_value) {
                 expr_ty default_ = typeparam->v.TypeVarTuple.default_value;
                 RETURN_IF_ERROR(
-                    codegen_type_param_bound_or_default(c, default_, typeparam->v.TypeVarTuple.name,
-                                                        (void *)typeparam, true));
+                    codegen_type_param_bound_or_default(c, default_, typeparam,
+                                                        _PY_SLOT_TYPEVAR_DEFAULT, true));
                 ADDOP_I(c, loc, CALL_INTRINSIC_2, INTRINSIC_SET_TYPEPARAM_DEFAULT);
-                seen_default = true;
-            }
-            else if (seen_default) {
-                return _PyCompile_Error(c, loc, "non-default type parameter '%U' "
-                                        "follows default type parameter",
-                                        typeparam->v.TypeVarTuple.name);
             }
             ADDOP_I(c, loc, COPY, 1);
             RETURN_IF_ERROR(codegen_nameop(c, loc, typeparam->v.TypeVarTuple.name, Store));
@@ -1378,15 +1345,9 @@ codegen_type_params(compiler *c, asdl_type_param_seq *type_params)
             if (typeparam->v.ParamSpec.default_value) {
                 expr_ty default_ = typeparam->v.ParamSpec.default_value;
                 RETURN_IF_ERROR(
-                    codegen_type_param_bound_or_default(c, default_, typeparam->v.ParamSpec.name,
-                                                        (void *)typeparam, false));
+                    codegen_type_param_bound_or_default(c, default_, typeparam,
+                                                        _PY_SLOT_TYPEVAR_DEFAULT, false));
                 ADDOP_I(c, loc, CALL_INTRINSIC_2, INTRINSIC_SET_TYPEPARAM_DEFAULT);
-                seen_default = true;
-            }
-            else if (seen_default) {
-                return _PyCompile_Error(c, loc, "non-default type parameter '%U' "
-                                        "follows default type parameter",
-                                        typeparam->v.ParamSpec.name);
             }
             ADDOP_I(c, loc, COPY, 1);
             RETURN_IF_ERROR(codegen_nameop(c, loc, typeparam->v.ParamSpec.name, Store));
@@ -1400,9 +1361,9 @@ codegen_type_params(compiler *c, asdl_type_param_seq *type_params)
 static int
 codegen_emit_function_body(compiler *c, asdl_stmt_seq *body)
 {
-    PySTEntryObject *ste = SYMTABLE_ENTRY(c);
+    const _PyCompile_ScopeInfo *si = CURRENT_SCOPE(c);
     Py_ssize_t first_instr = 0;
-    if (ste->ste_has_docstring) {
+    if (si->has_docstring) {
         PyObject *docstring = _PyAST_GetDocString(body);
         assert(docstring);
         first_instr = 1;
@@ -1417,7 +1378,7 @@ codegen_emit_function_body(compiler *c, asdl_stmt_seq *body)
 
     NEW_JUMP_TARGET_LABEL(c, start);
     USE_LABEL(c, start);
-    bool add_stopiteration_handler = ste->ste_coroutine || ste->ste_generator;
+    bool add_stopiteration_handler = (si->exec_flavor != _PY_EXEC_SYNC);
     if (add_stopiteration_handler) {
         /* codegen_wrap_in_stopiteration_handler will push a block, so we need to account for that */
         RETURN_IF_ERROR(
@@ -1436,53 +1397,6 @@ codegen_emit_function_body(compiler *c, asdl_stmt_seq *body)
 }
 
 static int
-codegen_function_body(compiler *c, stmt_ty s, int is_async, Py_ssize_t funcflags,
-                      int firstlineno)
-{
-    arguments_ty args;
-    identifier name;
-    asdl_stmt_seq *body;
-    int scope_type;
-
-    if (is_async) {
-        assert(s->kind == AsyncFunctionDef_kind);
-
-        args = s->v.AsyncFunctionDef.args;
-        name = s->v.AsyncFunctionDef.name;
-        body = s->v.AsyncFunctionDef.body;
-
-        scope_type = COMPILE_SCOPE_ASYNC_FUNCTION;
-    } else {
-        assert(s->kind == FunctionDef_kind);
-
-        args = s->v.FunctionDef.args;
-        name = s->v.FunctionDef.name;
-        body = s->v.FunctionDef.body;
-
-        scope_type = COMPILE_SCOPE_FUNCTION;
-    }
-
-    _PyCompile_CodeUnitMetadata umd = {
-        .u_argcount = asdl_seq_LEN(args->args),
-        .u_posonlyargcount = asdl_seq_LEN(args->posonlyargs),
-        .u_kwonlyargcount = asdl_seq_LEN(args->kwonlyargs),
-    };
-    RETURN_IF_ERROR(
-        codegen_enter_scope(c, name, scope_type, (void *)s, firstlineno, NULL, &umd));
-
-    RETURN_IF_ERROR_IN_SCOPE(c, codegen_emit_function_body(c, body));
-
-    PyCodeObject *co = _PyCompile_OptimizeAndAssemble(c, 1);
-    _PyCompile_ExitScope(c);
-    if (co == NULL) {
-        return ERROR;
-    }
-    int ret = codegen_make_closure(c, LOC(s), co, funcflags);
-    Py_DECREF(co);
-    return ret;
-}
-
-static int
 codegen_function(compiler *c, stmt_ty s, int is_async)
 {
     arguments_ty args;
@@ -1490,6 +1404,7 @@ codegen_function(compiler *c, stmt_ty s, int is_async)
     identifier name;
     asdl_expr_seq *decos;
     asdl_type_param_seq *type_params;
+    asdl_stmt_seq *body;
     Py_ssize_t funcflags;
     int firstlineno;
 
@@ -1501,6 +1416,7 @@ codegen_function(compiler *c, stmt_ty s, int is_async)
         decos = s->v.AsyncFunctionDef.decorator_list;
         name = s->v.AsyncFunctionDef.name;
         type_params = s->v.AsyncFunctionDef.type_params;
+        body = s->v.AsyncFunctionDef.body;
     } else {
         assert(s->kind == FunctionDef_kind);
 
@@ -1509,6 +1425,7 @@ codegen_function(compiler *c, stmt_ty s, int is_async)
         decos = s->v.FunctionDef.decorator_list;
         name = s->v.FunctionDef.name;
         type_params = s->v.FunctionDef.type_params;
+        body = s->v.FunctionDef.body;
     }
 
     RETURN_IF_ERROR(codegen_decorators(c, decos));
@@ -1537,24 +1454,19 @@ codegen_function(compiler *c, stmt_ty s, int is_async)
         if (num_typeparam_args == 2) {
             ADDOP_I(c, loc, SWAP, 2);
         }
-        PyObject *type_params_name = PyUnicode_FromFormat("<generic parameters of %U>", name);
-        if (!type_params_name) {
+        const _PyCompile_ScopeInfo *tp_scope = _PyCompile_LookupScope(
+            ANALYSIS(c), (void *)type_params, _PY_SLOT_TYPE_PARAMS);
+        if (tp_scope == NULL) {
             return ERROR;
         }
-        _PyCompile_CodeUnitMetadata umd = {
-            .u_argcount = num_typeparam_args,
-        };
-        int ret = codegen_enter_scope(c, type_params_name, COMPILE_SCOPE_ANNOTATIONS,
-                                      (void *)type_params, firstlineno, NULL, &umd);
-        Py_DECREF(type_params_name);
-        RETURN_IF_ERROR(ret);
+        RETURN_IF_ERROR(codegen_enter_scope(c, tp_scope, firstlineno));
         RETURN_IF_ERROR_IN_SCOPE(c, codegen_type_params(c, type_params));
         for (int i = 0; i < num_typeparam_args; i++) {
             ADDOP_I_IN_SCOPE(c, loc, LOAD_FAST, i);
         }
     }
 
-    int annotations_flag = codegen_function_annotations(c, loc, args, returns);
+    int annotations_flag = codegen_function_annotations(c, loc, s, args, returns);
     if (annotations_flag < 0) {
         if (is_generic) {
             _PyCompile_ExitScope(c);
@@ -1563,7 +1475,20 @@ codegen_function(compiler *c, stmt_ty s, int is_async)
     }
     funcflags |= annotations_flag;
 
-    int ret = codegen_function_body(c, s, is_async, funcflags, firstlineno);
+    FunctionLikeSpec fn_spec = {
+        .ast_ptr = (void *)s,
+        .slot = _PY_SLOT_PRIMARY,
+        .loc = loc,
+        .return_loc = loc,
+        .firstlineno = firstlineno,
+        .funcflags = funcflags,
+        .add_none = true,
+        .emit_annot_prologue = false,
+        .emit_return_value = false,
+        .body_kind = FUNC_BODY_STMT_SEQ,
+        .u.stmt_body = body,
+    };
+    int ret = codegen_compile_function_like(c, &fn_spec);
     if (is_generic) {
         RETURN_IF_ERROR_IN_SCOPE(c, ret);
     }
@@ -1622,16 +1547,19 @@ codegen_class_body(compiler *c, stmt_ty s, int firstlineno)
     */
 
     /* 1. compile the class body into a code object */
-    RETURN_IF_ERROR(
-        codegen_enter_scope(c, s->v.ClassDef.name, COMPILE_SCOPE_CLASS,
-                            (void *)s, firstlineno, s->v.ClassDef.name, NULL));
+    const _PyCompile_ScopeInfo *class_scope = _PyCompile_LookupScope(
+        ANALYSIS(c), (void *)s, _PY_SLOT_PRIMARY);
+    if (class_scope == NULL) {
+        return ERROR;
+    }
+    RETURN_IF_ERROR(codegen_enter_scope(c, class_scope, firstlineno));
 
     location loc = LOCATION(firstlineno, firstlineno, 0, 0);
     /* load (global) __name__ ... */
     RETURN_IF_ERROR_IN_SCOPE(c, codegen_nameop(c, loc, &_Py_ID(__name__), Load));
     /* ... and store it as __module__ */
     RETURN_IF_ERROR_IN_SCOPE(c, codegen_nameop(c, loc, &_Py_ID(__module__), Store));
-    ADDOP_LOAD_CONST_IN_SCOPE(c, loc, QUALNAME(c));
+    ADDOP_LOAD_CONST_IN_SCOPE(c, loc, METADATA(c)->u_qualname);
     RETURN_IF_ERROR_IN_SCOPE(c, codegen_nameop(c, loc, &_Py_ID(__qualname__), Store));
     ADDOP_LOAD_CONST_NEW_IN_SCOPE(c, loc, PyLong_FromLong(METADATA(c)->u_firstlineno));
     RETURN_IF_ERROR_IN_SCOPE(c, codegen_nameop(c, loc, &_Py_ID(__firstlineno__), Store));
@@ -1639,7 +1567,7 @@ codegen_class_body(compiler *c, stmt_ty s, int firstlineno)
     if (asdl_seq_LEN(type_params) > 0) {
         RETURN_IF_ERROR_IN_SCOPE(c, codegen_set_type_params_in_class(c, loc));
     }
-    if (SYMTABLE_ENTRY(c)->ste_needs_classdict) {
+    if (CURRENT_SCOPE(c)->needs_classdict) {
         ADDOP_IN_SCOPE(c, loc, LOAD_LOCALS);
 
         // We can't use codegen_nameop here because we need to generate a
@@ -1647,7 +1575,7 @@ codegen_class_body(compiler *c, stmt_ty s, int firstlineno)
         // that by default.
         ADDOP_N_IN_SCOPE(c, loc, STORE_DEREF, &_Py_ID(__classdict__), cellvars);
     }
-    if (SYMTABLE_ENTRY(c)->ste_has_conditional_annotations) {
+    if (CURRENT_SCOPE(c)->has_conditional_annots) {
         ADDOP_I_IN_SCOPE(c, loc, BUILD_SET, 0);
         ADDOP_N_IN_SCOPE(c, loc, STORE_DEREF, &_Py_ID(__conditional_annotations__), cellvars);
     }
@@ -1658,7 +1586,7 @@ codegen_class_body(compiler *c, stmt_ty s, int firstlineno)
         c, codegen_nameop(c, NO_LOCATION, &_Py_ID(__static_attributes__), Store));
     /* The following code is artificial */
     /* Set __classdictcell__ if necessary */
-    if (SYMTABLE_ENTRY(c)->ste_needs_classdict) {
+    if (CURRENT_SCOPE(c)->needs_classdict) {
         /* Store __classdictcell__ into class namespace */
         int i = _PyCompile_LookupCellvar(c, &_Py_ID(__classdict__));
         RETURN_IF_ERROR_IN_SCOPE(c, i);
@@ -1667,7 +1595,7 @@ codegen_class_body(compiler *c, stmt_ty s, int firstlineno)
             c, codegen_nameop(c, NO_LOCATION, &_Py_ID(__classdictcell__), Store));
     }
     /* Return __classcell__ if it is referenced, otherwise return None */
-    if (SYMTABLE_ENTRY(c)->ste_needs_class_closure) {
+    if (CURRENT_SCOPE(c)->needs_class_closure) {
         /* Store __classcell__ into class namespace & return it */
         int i = _PyCompile_LookupCellvar(c, &_Py_ID(__class__));
         RETURN_IF_ERROR_IN_SCOPE(c, i);
@@ -1725,15 +1653,12 @@ codegen_class(compiler *c, stmt_ty s)
     asdl_type_param_seq *type_params = s->v.ClassDef.type_params;
     int is_generic = asdl_seq_LEN(type_params) > 0;
     if (is_generic) {
-        PyObject *type_params_name = PyUnicode_FromFormat("<generic parameters of %U>",
-                                                         s->v.ClassDef.name);
-        if (!type_params_name) {
+        const _PyCompile_ScopeInfo *tp_scope = _PyCompile_LookupScope(
+            ANALYSIS(c), (void *)type_params, _PY_SLOT_TYPE_PARAMS);
+        if (tp_scope == NULL) {
             return ERROR;
         }
-        int ret = codegen_enter_scope(c, type_params_name, COMPILE_SCOPE_ANNOTATIONS,
-                                      (void *)type_params, firstlineno, s->v.ClassDef.name, NULL);
-        Py_DECREF(type_params_name);
-        RETURN_IF_ERROR(ret);
+        RETURN_IF_ERROR(codegen_enter_scope(c, tp_scope, firstlineno));
         RETURN_IF_ERROR_IN_SCOPE(c, codegen_type_params(c, type_params));
         _Py_DECLARE_STR(type_params, ".type_params");
         RETURN_IF_ERROR_IN_SCOPE(c, codegen_nameop(c, loc, &_Py_STR(type_params), Store));
@@ -1790,27 +1715,22 @@ static int
 codegen_typealias_body(compiler *c, stmt_ty s)
 {
     location loc = LOC(s);
-    PyObject *name = s->v.TypeAlias.name->v.Name.id;
     PyObject *defaults = PyTuple_Pack(1, _PyLong_GetOne());
     ADDOP_LOAD_CONST_NEW(c, loc, defaults);
-    RETURN_IF_ERROR(
-        codegen_setup_annotations_scope(c, LOC(s), s, name));
-
-    assert(!SYMTABLE_ENTRY(c)->ste_has_docstring);
-    VISIT_IN_SCOPE(c, expr, s->v.TypeAlias.value);
-    ADDOP_IN_SCOPE(c, loc, RETURN_VALUE);
-    PyCodeObject *co = _PyCompile_OptimizeAndAssemble(c, 0);
-    _PyCompile_ExitScope(c);
-    if (co == NULL) {
-        return ERROR;
-    }
-    if (codegen_rename_annotations_format_param(co) < 0) {
-        Py_DECREF(co);
-        return ERROR;
-    }
-    int ret = codegen_make_closure(c, loc, co, MAKE_FUNCTION_DEFAULTS);
-    Py_DECREF(co);
-    RETURN_IF_ERROR(ret);
+    FunctionLikeSpec spec = {
+        .ast_ptr = (void *)s,
+        .slot = _PY_SLOT_PRIMARY,
+        .loc = loc,
+        .return_loc = loc,
+        .firstlineno = loc.lineno,
+        .funcflags = MAKE_FUNCTION_DEFAULTS,
+        .add_none = false,
+        .emit_annot_prologue = true,
+        .emit_return_value = true,
+        .body_kind = FUNC_BODY_EXPR,
+        .u.expr_body = { .expr = s->v.TypeAlias.value, .unpack_starred = false },
+    };
+    RETURN_IF_ERROR(codegen_compile_function_like(c, &spec));
 
     ADDOP_I(c, loc, BUILD_TUPLE, 3);
     ADDOP_I(c, loc, CALL_INTRINSIC_1, INTRINSIC_TYPEALIAS);
@@ -1825,15 +1745,12 @@ codegen_typealias(compiler *c, stmt_ty s)
     int is_generic = asdl_seq_LEN(type_params) > 0;
     PyObject *name = s->v.TypeAlias.name->v.Name.id;
     if (is_generic) {
-        PyObject *type_params_name = PyUnicode_FromFormat("<generic parameters of %U>",
-                                                         name);
-        if (!type_params_name) {
+        const _PyCompile_ScopeInfo *tp_scope = _PyCompile_LookupScope(
+            ANALYSIS(c), (void *)type_params, _PY_SLOT_TYPE_PARAMS);
+        if (tp_scope == NULL) {
             return ERROR;
         }
-        int ret = codegen_enter_scope(c, type_params_name, COMPILE_SCOPE_ANNOTATIONS,
-                                      (void *)type_params, loc.lineno, NULL, NULL);
-        Py_DECREF(type_params_name);
-        RETURN_IF_ERROR(ret);
+        RETURN_IF_ERROR(codegen_enter_scope(c, tp_scope, loc.lineno));
         ADDOP_LOAD_CONST_IN_SCOPE(c, loc, name);
         RETURN_IF_ERROR_IN_SCOPE(c, codegen_type_params(c, type_params));
     }
@@ -2095,7 +2012,6 @@ codegen_ifexp(compiler *c, expr_ty e)
 static int
 codegen_lambda(compiler *c, expr_ty e)
 {
-    PyCodeObject *co;
     Py_ssize_t funcflags;
     arguments_ty args = e->v.Lambda.args;
     assert(e->kind == Lambda_kind);
@@ -2104,36 +2020,26 @@ codegen_lambda(compiler *c, expr_ty e)
     funcflags = codegen_default_arguments(c, loc, args);
     RETURN_IF_ERROR(funcflags);
 
-    _PyCompile_CodeUnitMetadata umd = {
-        .u_argcount = asdl_seq_LEN(args->args),
-        .u_posonlyargcount = asdl_seq_LEN(args->posonlyargs),
-        .u_kwonlyargcount = asdl_seq_LEN(args->kwonlyargs),
-    };
-    _Py_DECLARE_STR(anon_lambda, "<lambda>");
-    RETURN_IF_ERROR(
-        codegen_enter_scope(c, &_Py_STR(anon_lambda), COMPILE_SCOPE_LAMBDA,
-                            (void *)e, e->lineno, NULL, &umd));
-
-    assert(!SYMTABLE_ENTRY(c)->ste_has_docstring);
-
-    VISIT_IN_SCOPE(c, expr, e->v.Lambda.body);
-    if (SYMTABLE_ENTRY(c)->ste_generator) {
-        co = _PyCompile_OptimizeAndAssemble(c, 0);
-    }
-    else {
-        location loc = LOC(e->v.Lambda.body);
-        ADDOP_IN_SCOPE(c, loc, RETURN_VALUE);
-        co = _PyCompile_OptimizeAndAssemble(c, 1);
-    }
-    _PyCompile_ExitScope(c);
-    if (co == NULL) {
+    const _PyCompile_ScopeInfo *si = _PyCompile_LookupScope(
+        ANALYSIS(c), (void *)e, _PY_SLOT_PRIMARY);
+    if (si == NULL) {
         return ERROR;
     }
-
-    int ret = codegen_make_closure(c, loc, co, funcflags);
-    Py_DECREF(co);
-    RETURN_IF_ERROR(ret);
-    return SUCCESS;
+    bool is_gen = (si->exec_flavor == _PY_EXEC_GENERATOR);
+    FunctionLikeSpec spec = {
+        .ast_ptr = (void *)e,
+        .slot = _PY_SLOT_PRIMARY,
+        .loc = loc,
+        .return_loc = LOC(e->v.Lambda.body),
+        .firstlineno = e->lineno,
+        .funcflags = funcflags,
+        .add_none = !is_gen,
+        .emit_annot_prologue = false,
+        .emit_return_value = !is_gen,
+        .body_kind = FUNC_BODY_EXPR,
+        .u.expr_body = { .expr = e->v.Lambda.body, .unpack_starred = false },
+    };
+    return codegen_compile_function_like(c, &spec);
 }
 
 static int
@@ -2290,13 +2196,9 @@ codegen_return(compiler *c, stmt_ty s)
     int preserve_tos = ((s->v.Return.value != NULL) &&
                         (s->v.Return.value->kind != Constant_kind));
 
-    PySTEntryObject *ste = SYMTABLE_ENTRY(c);
-    if (!_PyST_IsFunctionLike(ste)) {
-        return _PyCompile_Error(c, loc, "'return' outside function");
-    }
-    if (s->v.Return.value != NULL && ste->ste_coroutine && ste->ste_generator) {
-        return _PyCompile_Error(c, loc, "'return' with value in async generator");
-    }
+    assert(_PyCompile_ScopeIsFunctionLike(CURRENT_SCOPE(c)));
+    assert(!(s->v.Return.value != NULL &&
+             CURRENT_SCOPE(c)->exec_flavor == _PY_EXEC_ASYNC_GENERATOR));
 
     if (preserve_tos) {
         VISIT(c, expr, s->v.Return.value);
@@ -2555,9 +2457,7 @@ codegen_try_except(compiler *c, stmt_ty s)
         excepthandler_ty handler = (excepthandler_ty)asdl_seq_GET(
             s->v.Try.handlers, i);
         location loc = LOC(handler);
-        if (!handler->v.ExceptHandler.type && i < n-1) {
-            return _PyCompile_Error(c, loc, "default 'except:' must be last");
-        }
+        assert(handler->v.ExceptHandler.type || i == n - 1);
         NEW_JUMP_TARGET_LABEL(c, next_except);
         except = next_except;
         if (handler->v.ExceptHandler.type) {
@@ -2930,7 +2830,7 @@ codegen_import_as(compiler *c, location loc,
 static int
 codegen_validate_lazy_import(compiler *c, location loc)
 {
-    if (_PyCompile_ScopeType(c) != COMPILE_SCOPE_MODULE) {
+    if (CURRENT_SCOPE(c)->kind != _PY_SCOPE_MODULE) {
         return _PyCompile_Error(
             c, loc, "lazy imports only allowed in module scope");
     }
@@ -2963,7 +2863,7 @@ codegen_import(compiler *c, stmt_ty s)
             ADDOP_NAME_CUSTOM(c, loc, IMPORT_NAME, alias->name, names, 2, 1);
         } else {
             if (_PyCompile_InExceptionHandler(c) ||
-                _PyCompile_ScopeType(c) != COMPILE_SCOPE_MODULE) {
+                CURRENT_SCOPE(c)->kind != _PY_SCOPE_MODULE) {
                 // force eager import in try/except block
                 ADDOP_NAME_CUSTOM(c, loc, IMPORT_NAME, alias->name, names, 2, 2);
             } else {
@@ -3029,7 +2929,7 @@ codegen_from_import(compiler *c, stmt_ty s)
     } else {
         alias_ty alias = (alias_ty)asdl_seq_GET(s->v.ImportFrom.names, 0);
         if (_PyCompile_InExceptionHandler(c) ||
-            _PyCompile_ScopeType(c) != COMPILE_SCOPE_MODULE ||
+            CURRENT_SCOPE(c)->kind != _PY_SCOPE_MODULE ||
             PyUnicode_READ_CHAR(alias->name, 0) == '*') {
             // forced non-lazy import due to try/except or import *
             ADDOP_NAME_CUSTOM(c, LOC(s), IMPORT_NAME, from, names, 2, 2);
@@ -3113,13 +3013,7 @@ codegen_stmt_expr(compiler *c, location loc, expr_ty value)
     return SUCCESS;
 }
 
-#define CODEGEN_COND_BLOCK(FUNC, C, S) \
-    do { \
-        _PyCompile_EnterConditionalBlock((C)); \
-        int result = FUNC((C), (S)); \
-        _PyCompile_LeaveConditionalBlock((C)); \
-        return result; \
-    } while(0)
+#define CODEGEN_COND_BLOCK(FUNC, C, S) return FUNC((C), (S))
 
 static int
 codegen_visit_stmt(compiler *c, stmt_ty s)
@@ -3300,8 +3194,7 @@ addop_binary(compiler *c, location loc, operator_ty binop,
 
 static int
 codegen_addop_yield(compiler *c, location loc) {
-    PySTEntryObject *ste = SYMTABLE_ENTRY(c);
-    if (ste->ste_generator && ste->ste_coroutine) {
+    if (CURRENT_SCOPE(c)->exec_flavor == _PY_EXEC_ASYNC_GENERATOR) {
         ADDOP_I(c, loc, CALL_INTRINSIC_1, INTRINSIC_ASYNC_GEN_WRAP);
     }
     ADDOP_I(c, loc, YIELD_VALUE, 0);
@@ -3329,35 +3222,40 @@ codegen_nameop(compiler *c, location loc,
         return ERROR;
     }
 
-    _PyCompile_optype optype;
+    _PyCompile_NameOpKind optype;
     Py_ssize_t arg = 0;
-    int scope = _PyCompile_ResolveNameop(c, mangled, &optype, &arg);
-    if (scope < 0) {
+    if (_PyCompile_ResolveName(c, mangled, &optype, &arg) < 0) {
         Py_DECREF(mangled);
         return ERROR;
     }
+    Py_DECREF(mangled);
 
     int op = 0;
     switch (optype) {
-    case COMPILE_OP_DEREF:
+    case _PY_NAMEOP_DEREF_CELL:
+    case _PY_NAMEOP_DEREF_FREE:
+        switch (ctx) {
+        case Load: op = LOAD_DEREF; break;
+        case Store: op = STORE_DEREF; break;
+        case Del:
+            ADDOP(c, loc, PUSH_NULL);
+            op = STORE_DEREF;
+            break;
+        }
+        break;
+    case _PY_NAMEOP_CLASSDICT_OR_DEREF:
         switch (ctx) {
         case Load:
-            if (SYMTABLE_ENTRY(c)->ste_type == ClassBlock) {
-                op = LOAD_FROM_DICT_OR_DEREF;
-                // First load the locals
+            op = LOAD_FROM_DICT_OR_DEREF;
+            if (CURRENT_SCOPE(c)->class_lookup == _PY_CLASS_LOOKUP_BODY) {
                 if (codegen_addop_noarg(INSTR_SEQUENCE(c), LOAD_LOCALS, loc) < 0) {
-                    goto error;
-                }
-            }
-            else if (SYMTABLE_ENTRY(c)->ste_can_see_class_scope) {
-                op = LOAD_FROM_DICT_OR_DEREF;
-                // First load the classdict
-                if (codegen_load_classdict_freevar(c, loc) < 0) {
-                    goto error;
+                    return ERROR;
                 }
             }
             else {
-                op = LOAD_DEREF;
+                if (codegen_load_classdict_freevar(c, loc) < 0) {
+                    return ERROR;
+                }
             }
             break;
         case Store: op = STORE_DEREF; break;
@@ -3367,25 +3265,29 @@ codegen_nameop(compiler *c, location loc,
             break;
         }
         break;
-    case COMPILE_OP_FAST:
+    case _PY_NAMEOP_FAST:
         switch (ctx) {
         case Load: op = LOAD_FAST; break;
         case Store: op = STORE_FAST; break;
         case Del: op = DELETE_FAST; break;
         }
-        ADDOP_N(c, loc, op, mangled, varnames);
-        return SUCCESS;
-    case COMPILE_OP_GLOBAL:
+        break;
+    case _PY_NAMEOP_GLOBAL:
+        switch (ctx) {
+        case Load: op = LOAD_GLOBAL; break;
+        case Store: op = STORE_GLOBAL; break;
+        case Del:
+            ADDOP(c, loc, PUSH_NULL);
+            op = STORE_GLOBAL;
+            break;
+        }
+        break;
+    case _PY_NAMEOP_CLASSDICT_OR_GLOBAL:
         switch (ctx) {
         case Load:
-            if (SYMTABLE_ENTRY(c)->ste_can_see_class_scope && scope == GLOBAL_IMPLICIT) {
-                op = LOAD_FROM_DICT_OR_GLOBALS;
-                // First load the classdict
-                if (codegen_load_classdict_freevar(c, loc) < 0) {
-                    goto error;
-                }
-            } else {
-                op = LOAD_GLOBAL;
+            op = LOAD_FROM_DICT_OR_GLOBALS;
+            if (codegen_load_classdict_freevar(c, loc) < 0) {
+                return ERROR;
             }
             break;
         case Store: op = STORE_GLOBAL; break;
@@ -3395,15 +3297,9 @@ codegen_nameop(compiler *c, location loc,
             break;
         }
         break;
-    case COMPILE_OP_NAME:
+    case _PY_NAMEOP_NAME:
         switch (ctx) {
-        case Load:
-            /* LOAD_NAME in a class reads the class dict; inlined comps must not. */
-            op = (SCOPE_TYPE(c) == COMPILE_SCOPE_CLASS
-                  && SYMTABLE_ENTRY(c)->ste_type == InlinedComprehensionBlock)
-                ? LOAD_GLOBAL
-                : LOAD_NAME;
-            break;
+        case Load: op = LOAD_NAME; break;
         case Store: op = STORE_NAME; break;
         case Del:
             ADDOP(c, loc, PUSH_NULL);
@@ -3414,16 +3310,11 @@ codegen_nameop(compiler *c, location loc,
     }
 
     assert(op);
-    Py_DECREF(mangled);
     if (op == LOAD_GLOBAL) {
         arg <<= 1;
     }
     ADDOP_I(c, loc, op, arg);
     return SUCCESS;
-
-error:
-    Py_DECREF(mangled);
-    return ERROR;
 }
 
 static int
@@ -3905,9 +3796,7 @@ is_import_originated(compiler *c, expr_ty e)
         return 0;
     }
 
-    long flags = _PyST_GetSymbol(SYMTABLE(c)->st_top, e->v.Name.id);
-    RETURN_IF_ERROR(flags);
-    return flags & DEF_IMPORT;
+    return _PyCompile_AnalysisModuleIsImported(ANALYSIS(c), e->v.Name.id);
 }
 
 static int
@@ -3925,14 +3814,15 @@ can_optimize_super_call(compiler *c, expr_ty attr)
 
     PyObject *super_name = e->v.Call.func->v.Name.id;
     // detect statically-visible shadowing of 'super' name
-    int scope = _PyST_GetScope(SYMTABLE_ENTRY(c), super_name);
-    RETURN_IF_ERROR(scope);
-    if (scope != GLOBAL_IMPLICIT) {
+    _PyCompile_NameOpKind super_op;
+    bool is_gi = false;
+    RETURN_IF_ERROR(_PyCompile_CheckNameScope(c, super_name, &super_op, &is_gi));
+    if (!is_gi) {
         return 0;
     }
-    scope = _PyST_GetScope(SYMTABLE(c)->st_top, super_name);
-    RETURN_IF_ERROR(scope);
-    if (scope != 0) {
+    int mod_has = _PyCompile_AnalysisModuleHasSymbol(ANALYSIS(c), super_name);
+    RETURN_IF_ERROR(mod_has);
+    if (mod_has != 0) {
         return 0;
     }
 
@@ -3958,8 +3848,11 @@ can_optimize_super_call(compiler *c, expr_ty attr)
         METADATA(c)->u_posonlyargcount == 0) {
         return 0;
     }
-    // __class__ cell should be available
-    if (_PyCompile_GetRefType(c, &_Py_ID(__class__)) == FREE) {
+    // __class__ cell should be available as a free variable
+    _PyCompile_NameOpKind cls_op;
+    bool cls_gi = false;
+    RETURN_IF_ERROR(_PyCompile_CheckNameScope(c, &_Py_ID(__class__), &cls_op, &cls_gi));
+    if (cls_op == _PY_NAMEOP_DEREF_FREE || cls_op == _PY_NAMEOP_CLASSDICT_OR_DEREF) {
         return 1;
     }
     return 0;
@@ -3981,7 +3874,6 @@ load_args_for_super(compiler *c, expr_ty e) {
 
     // load __class__ cell
     PyObject *name = &_Py_ID(__class__);
-    assert(_PyCompile_GetRefType(c, name) == FREE);
     RETURN_IF_ERROR(codegen_nameop(c, loc, name, Load));
 
     // load self (first argument)
@@ -4046,14 +3938,12 @@ maybe_optimize_function_call(compiler *c, expr_ty e, jump_target_label end)
         if (arg_expr->kind == SetComp_kind) {
             /* A comprehension that is not inlined returns its set from a
                call, so a trace function may still hold a reference to it. */
-            PySTEntryObject *entry = _PySymtable_Lookup(SYMTABLE(c),
-                                                        (void *)arg_expr);
-            if (entry == NULL) {
+            const _PyCompile_ScopeInfo *comp_scope = _PyCompile_LookupScope(
+                ANALYSIS(c), (void *)arg_expr, _PY_SLOT_PRIMARY);
+            if (comp_scope == NULL) {
                 return ERROR;
             }
-            int is_inlined = (entry->ste_type == InlinedComprehensionBlock);
-            Py_DECREF(entry);
-            if (!is_inlined) {
+            if (!comp_scope->is_inlined_comp) {
                 return 0;
             }
         }
@@ -4078,12 +3968,15 @@ maybe_optimize_function_call(compiler *c, expr_ty e, jump_target_label end)
         return 0;
     }
 
-    PySTEntryObject *generator_entry = _PySymtable_Lookup(SYMTABLE(c), (void *)arg_expr);
-    if (generator_entry->ste_coroutine) {
-        Py_DECREF(generator_entry);
+    const _PyCompile_ScopeInfo *gen_scope = _PyCompile_LookupScope(
+        ANALYSIS(c), (void *)arg_expr, _PY_SLOT_PRIMARY);
+    if (gen_scope == NULL) {
+        return ERROR;
+    }
+    if (gen_scope->exec_flavor == _PY_EXEC_COROUTINE ||
+        gen_scope->exec_flavor == _PY_EXEC_ASYNC_GENERATOR) {
         return 0;
     }
-    Py_DECREF(generator_entry);
 
     int optimized = 0;
     NEW_JUMP_TARGET_LABEL(c, skip_optimization);
@@ -4917,47 +4810,35 @@ codegen_async_comprehension_generator(compiler *c, location loc,
     return SUCCESS;
 }
 
+typedef struct {
+    PyObject *pushed_locals;
+    jump_target_label cleanup;
+} inlined_comp_state;
+
 static int
 codegen_push_inlined_comprehension_locals(compiler *c, location loc,
-                                          PySTEntryObject *comp,
-                                          _PyCompile_InlinedComprehensionState *state)
+                                          const _PyCompile_InlinedCompPlan *plan,
+                                          inlined_comp_state *state)
 {
-    // iterate over names bound in the comprehension and ensure we isolate
-    // them from the outer scope as needed
-    PyObject *k, *v;
-    Py_ssize_t pos = 0;
-    while (PyDict_Next(comp->ste_symbols, &pos, &k, &v)) {
-        long symbol = PyLong_AsLong(v);
-        assert(symbol >= 0 || PyErr_Occurred());
-        RETURN_IF_ERROR(symbol);
-        long scope = SYMBOL_TO_SCOPE(symbol);
-
-        if ((symbol & DEF_LOCAL) && !(symbol & DEF_NONLOCAL)) {
-            // local names bound in comprehension must be isolated from
-            // outer scope; push existing value (which may be NULL if
-            // not defined) on stack
+    for (Py_ssize_t i = 0; i < plan->n_saved_locals; i++) {
+        const _PyCompile_CompSavedLocal *sl = &plan->saved_locals[i];
+        if (state->pushed_locals == NULL) {
+            state->pushed_locals = PyList_New(0);
             if (state->pushed_locals == NULL) {
-                state->pushed_locals = PyList_New(0);
-                if (state->pushed_locals == NULL) {
-                    return ERROR;
-                }
-            }
-            // in the case of a cell, this will actually push the cell
-            // itself to the stack, then we'll create a new one for the
-            // comprehension and restore the original one after
-            ADDOP_NAME(c, loc, LOAD_FAST_AND_CLEAR, k, varnames);
-            if (scope == CELL) {
-                ADDOP_NAME(c, loc, MAKE_CELL, k, cellvars);
-            }
-            if (PyList_Append(state->pushed_locals, k) < 0) {
                 return ERROR;
             }
-            if (METADATA(c)->u_fasthidden != NULL) {
-                /* For Module/Class scopes, assemble needs to set CO_FAST_HIDDEN on these names */
-                if (PySet_Add(METADATA(c)->u_fasthidden, k) < 0) {
-                    return ERROR;
-                }
+        }
+        ADDOP_NAME(c, loc, LOAD_FAST_AND_CLEAR, sl->local_name, varnames);
+        if (sl->needs_cell_recreation) {
+            if (sl->enclosing_is_free) {
+                ADDOP_NAME(c, loc, MAKE_CELL, sl->local_name, freevars);
             }
+            else {
+                ADDOP_NAME(c, loc, MAKE_CELL, sl->local_name, cellvars);
+            }
+        }
+        if (PyList_Append(state->pushed_locals, sl->local_name) < 0) {
+            return ERROR;
         }
     }
     if (state->pushed_locals) {
@@ -4985,13 +4866,12 @@ codegen_push_inlined_comprehension_locals(compiler *c, location loc,
 
 static int
 push_inlined_comprehension_state(compiler *c, location loc,
-                                 PySTEntryObject *comp,
-                                 _PyCompile_InlinedComprehensionState *state)
+                                 const _PyCompile_InlinedCompPlan *plan,
+                                 inlined_comp_state *state)
 {
-    RETURN_IF_ERROR(
-        _PyCompile_EnterInlinedComprehensionScope(c, comp, state));
-    if (codegen_push_inlined_comprehension_locals(c, loc, comp, state) < 0){
-        _PyCompile_ExitInlinedComprehensionScope(c, state);
+    RETURN_IF_ERROR(_PyCompile_PushInlinedComp(c, plan));
+    if (codegen_push_inlined_comprehension_locals(c, loc, plan, state) < 0) {
+        _PyCompile_PopInlinedComp(c);
         return ERROR;
     }
     return SUCCESS;
@@ -4999,7 +4879,7 @@ push_inlined_comprehension_state(compiler *c, location loc,
 
 static int
 restore_inlined_comprehension_locals(compiler *c, location loc,
-                                     _PyCompile_InlinedComprehensionState *state)
+                                     inlined_comp_state *state)
 {
     PyObject *k;
     // pop names we pushed to stack earlier
@@ -5021,7 +4901,7 @@ restore_inlined_comprehension_locals(compiler *c, location loc,
 
 static int
 codegen_pop_inlined_comprehension_locals(compiler *c, location loc,
-                                         _PyCompile_InlinedComprehensionState *state)
+                                         inlined_comp_state *state)
 {
     if (state->pushed_locals) {
         ADDOP(c, NO_LOCATION, POP_BLOCK);
@@ -5048,11 +4928,11 @@ codegen_pop_inlined_comprehension_locals(compiler *c, location loc,
 
 static int
 pop_inlined_comprehension_state(compiler *c, location loc,
-                                _PyCompile_InlinedComprehensionState *state)
+                                inlined_comp_state *state)
 {
-    int result = codegen_pop_inlined_comprehension_locals(c, loc, state);
-    RETURN_IF_ERROR(_PyCompile_ExitInlinedComprehensionScope(c, state));
-    return result;
+    int rc = codegen_pop_inlined_comprehension_locals(c, loc, state);
+    _PyCompile_PopInlinedComp(c);
+    return rc;
 }
 
 static int
@@ -5093,14 +4973,17 @@ codegen_comprehension(compiler *c, expr_ty e, int type,
                       expr_ty val, bool avoid_creation)
 {
     PyCodeObject *co = NULL;
-    _PyCompile_InlinedComprehensionState inline_state = {NULL, NO_LABEL, NULL};
+    inlined_comp_state inline_state = {NULL, NO_LABEL};
+    bool inlined_pushed = false;
     comprehension_ty outermost;
-    PySTEntryObject *entry = _PySymtable_Lookup(SYMTABLE(c), (void *)e);
-    if (entry == NULL) {
+    const _PyCompile_ScopeInfo *comp_scope = _PyCompile_LookupScope(
+        ANALYSIS(c), (void *)e, _PY_SLOT_PRIMARY);
+    if (comp_scope == NULL) {
         goto error;
     }
-    int is_inlined = (entry->ste_type == InlinedComprehensionBlock);
-    int is_async_comprehension = entry->ste_coroutine;
+    int is_inlined = comp_scope->is_inlined_comp;
+    int is_async_comprehension = (comp_scope->exec_flavor == _PY_EXEC_COROUTINE ||
+                                  comp_scope->exec_flavor == _PY_EXEC_ASYNC_GENERATOR);
 
     location loc = LOC(e);
 
@@ -5108,18 +4991,15 @@ codegen_comprehension(compiler *c, expr_ty e, int type,
     IterStackPosition iter_state;
     if (is_inlined) {
         VISIT(c, expr, outermost->iter);
-        if (push_inlined_comprehension_state(c, loc, entry, &inline_state) < 0) {
+        if (push_inlined_comprehension_state(c, loc, comp_scope->inlined_comp, &inline_state)) {
             goto error;
         }
+        inlined_pushed = true;
         iter_state = ITERABLE_ON_STACK;
     }
     else {
         /* Receive outermost iter as an implicit argument */
-        _PyCompile_CodeUnitMetadata umd = {
-            .u_argcount = 1,
-        };
-        if (codegen_enter_scope(c, name, COMPILE_SCOPE_COMPREHENSION,
-                                (void *)e, e->lineno, NULL, &umd) < 0) {
+        if (codegen_enter_scope(c, comp_scope, e->lineno) < 0) {
             goto error;
         }
         if (type == COMP_GENEXP) {
@@ -5147,7 +5027,6 @@ codegen_comprehension(compiler *c, expr_ty e, int type,
             iter_state = ITERABLE_IN_LOCAL;
         }
     }
-    Py_CLEAR(entry);
 
     if (type != COMP_GENEXP) {
         if (codegen_comprehension_init_container(
@@ -5161,6 +5040,7 @@ codegen_comprehension(compiler *c, expr_ty e, int type,
     }
 
     if (is_inlined) {
+        inlined_pushed = false;
         if (pop_inlined_comprehension_state(c, loc, &inline_state) < 0) {
             goto error_in_scope;
         }
@@ -5201,8 +5081,8 @@ codegen_comprehension(compiler *c, expr_ty e, int type,
     return SUCCESS;
 error_in_scope:
     if (is_inlined) {
-        if (inline_state.saved_ste != NULL) {
-            _PyCompile_ExitInlinedComprehensionScope(c, &inline_state);
+        if (inlined_pushed) {
+            _PyCompile_PopInlinedComp(c);
         }
     }
     else {
@@ -5210,7 +5090,6 @@ error_in_scope:
     }
 error:
     Py_XDECREF(co);
-    Py_XDECREF(entry);
     Py_XDECREF(inline_state.pushed_locals);
     return ERROR;
 }
@@ -5544,9 +5423,7 @@ codegen_visit_expr_impl(compiler *c, expr_ty e, bool result_is_unused)
     case DictComp_kind:
         return codegen_dictcomp(c, e);
     case Yield_kind:
-        if (!_PyST_IsFunctionLike(SYMTABLE_ENTRY(c))) {
-            return _PyCompile_Error(c, loc, "'yield' outside function");
-        }
+        assert(_PyCompile_ScopeIsFunctionLike(CURRENT_SCOPE(c)));
         if (e->v.Yield.value) {
             VISIT(c, expr, e->v.Yield.value);
         }
@@ -5556,12 +5433,9 @@ codegen_visit_expr_impl(compiler *c, expr_ty e, bool result_is_unused)
         ADDOP_YIELD(c, loc);
         break;
     case YieldFrom_kind:
-        if (!_PyST_IsFunctionLike(SYMTABLE_ENTRY(c))) {
-            return _PyCompile_Error(c, loc, "'yield from' outside function");
-        }
-        if (SCOPE_TYPE(c) == COMPILE_SCOPE_ASYNC_FUNCTION) {
-            return _PyCompile_Error(c, loc, "'yield from' inside async function");
-        }
+        assert(_PyCompile_ScopeIsFunctionLike(CURRENT_SCOPE(c)));
+        assert(CURRENT_SCOPE(c)->exec_flavor != _PY_EXEC_COROUTINE &&
+               CURRENT_SCOPE(c)->exec_flavor != _PY_EXEC_ASYNC_GENERATOR);
         VISIT(c, expr, e->v.YieldFrom.value);
         ADDOP_I(c, loc, GET_ITER, GET_ITER_YIELD_FROM);
         ADDOP_LOAD_CONST(c, loc, Py_None);
@@ -5813,8 +5687,8 @@ codegen_annassign(compiler *c, stmt_ty s)
     case Name_kind:
         /* If we have a simple name in a module or class, store annotation. */
         if (s->v.AnnAssign.simple &&
-            (SCOPE_TYPE(c) == COMPILE_SCOPE_MODULE ||
-             SCOPE_TYPE(c) == COMPILE_SCOPE_CLASS)) {
+            (CURRENT_SCOPE(c)->kind == _PY_SCOPE_MODULE ||
+             CURRENT_SCOPE(c)->kind == _PY_SCOPE_CLASS)) {
             if (future_annotations) {
                 VISIT(c, annexpr, s->v.AnnAssign.annotation);
                 ADDOP_NAME(c, loc, LOAD_NAME, &_Py_ID(__annotations__), names);
@@ -5823,11 +5697,24 @@ codegen_annassign(compiler *c, stmt_ty s)
                 ADDOP(c, loc, STORE_SUBSCR);
             }
             else {
-                PyObject *conditional_annotation_index = NULL;
-                RETURN_IF_ERROR(_PyCompile_AddDeferredAnnotation(
-                    c, s, &conditional_annotation_index));
-                if (conditional_annotation_index != NULL) {
-                    if (SCOPE_TYPE(c) == COMPILE_SCOPE_CLASS) {
+                const _PyCompile_ScopeInfo *si = CURRENT_SCOPE(c);
+                int32_t cond_idx = -1;
+                bool found = false;
+                for (Py_ssize_t i = 0; i < si->n_deferred_annots; i++) {
+                    if (si->deferred_annots[i].ann_stmt == s) {
+                        cond_idx = si->deferred_annots[i].cond_index;
+                        found = true;
+                        break;
+                    }
+                }
+                assert(found);
+                (void)found;
+                if (cond_idx >= 0) {
+                    PyObject *conditional_annotation_index = PyLong_FromLong(cond_idx);
+                    if (conditional_annotation_index == NULL) {
+                        return ERROR;
+                    }
+                    if (si->kind == _PY_SCOPE_CLASS) {
                         ADDOP_NAME(c, loc, LOAD_DEREF, &_Py_ID(__conditional_annotations__), cellvars);
                     }
                     else {

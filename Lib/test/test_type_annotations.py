@@ -4,6 +4,7 @@ import itertools
 import textwrap
 import types
 import unittest
+from test import support
 from test.support import run_code, check_syntax_error, import_helper, cpython_only
 from test.test_inspect import inspect_stringized_annotations
 
@@ -954,3 +955,80 @@ class RegressionTests(unittest.TestCase):
                 """
                 with self.assertRaises(TypeError):
                     run_code(code)
+
+    def test_annotation_binding_format_name(self):
+        # User variables named "format" inside annotations must not collide
+        # with __annotate__'s internal ".format" slot 0 parameter.
+        def f_cell(x: [(lambda: format) for format in [int]]):
+            pass
+
+        annos = f_cell.__annotate__(1)
+        self.assertEqual([fn() for fn in annos["x"]], [int])
+
+        def f_comp(x: [format for format in [int]]):
+            pass
+
+        self.assertEqual(f_comp.__annotate__(1), {"x": [int]})
+        self.assertEqual(f_comp.__annotate__.__code__.co_varnames[0], "format")
+        self.assertEqual(f_comp.__annotate__.__code__.co_varnames[1], "format")
+
+    def test_module_no_unused_conditional_annotations_cellvar(self):
+        co_uncond = compile("x: int", "<test>", "exec")
+        self.assertNotIn("__conditional_annotations__", co_uncond.co_cellvars)
+        co_cond = compile("if True:\n    x: int", "<test>", "exec")
+        self.assertNotIn("__conditional_annotations__", co_cond.co_cellvars)
+
+    def test_class_conditional_annotations_user_name(self):
+        # User references to __conditional_annotations__ in class annotations
+        # must follow normal class/global resolution, not be hijacked by the
+        # compiler's internal conditional-annotations tracking set.
+        ns = run_code("""
+            __conditional_annotations__ = int
+
+            class GlobalRef:
+                global __conditional_annotations__
+                if True:
+                    x: __conditional_annotations__
+                if False:
+                    skipped: str
+
+            class ClassLocal:
+                __conditional_annotations__ = float
+                if True:
+                    x: __conditional_annotations__
+                if False:
+                    skipped: str
+
+            class ClassDeletedToGlobal:
+                __conditional_annotations__ = float
+                del __conditional_annotations__
+                if True:
+                    x: __conditional_annotations__
+                if False:
+                    skipped: str
+        """)
+        self.assertEqual(ns["GlobalRef"].__annotations__, {"x": int})
+        self.assertEqual(ns["ClassLocal"].__annotations__, {"x": float})
+        self.assertEqual(ns["ClassDeletedToGlobal"].__annotations__, {"x": int})
+
+    @support.nomemtest
+    def test_compiler_analysis_oom_cleanup(self):
+        src = textwrap.dedent("""
+            class GenericBox[T: int]:
+                if True:
+                    x: T
+                    ys: [y for y in (1, 2)]
+                def method[U = str](self, a: U) -> list[T]:
+                    return [a for _ in [1] if a]
+            type Alias[V] = dict[str, V]
+        """)
+        for start in range(120):
+            try:
+                with support.inject_memory_error_cm(start, start + 1):
+                    co = compile(src, "<oom_test>", "exec")
+            except MemoryError:
+                continue
+            self.assertIsInstance(co, types.CodeType)
+            break
+
+
