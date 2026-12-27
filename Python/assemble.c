@@ -615,7 +615,15 @@ compute_localsplus_info(_PyCompile_CodeUnitMetadata *umd, int nlocalsplus,
            was added to u_freevars with the wrong index due to not taking into
            account cellvars already present, see gh-128632. */
         assert(offset > cellvar_offset);
-        _Py_set_localsplus_info(offset, k, CO_FAST_FREE, names, kinds);
+        _PyLocals_Kind kind = CO_FAST_FREE;
+        if (umd->u_fallback_freevars != NULL) {
+            int is_fb = PySet_Contains(umd->u_fallback_freevars, k);
+            RETURN_IF_ERROR(is_fb);
+            if (is_fb) {
+                kind |= CO_FAST_FALLBACK;
+            }
+        }
+        _Py_set_localsplus_info(offset, k, kind, names, kinds);
     }
     return SUCCESS;
 }

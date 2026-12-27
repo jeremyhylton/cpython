@@ -10620,6 +10620,13 @@
                 SET_CURRENT_CACHED_VALUES(0);
                 JUMP_TO_ERROR();
             }
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if (co->co_nfreevars > 0) {
+                _PyFrame_SetStackPointer(frame, stack_pointer);
+                _PyFrame_StackPointerValidate(frame);
+                _PyEval_LinkCellFallback(frame, co, oparg, (PyCellObject *)cell);
+                _PyFrame_StackPointerInvalidate(frame);
+            }
             _PyStackRef tmp = GETLOCAL(oparg);
             GETLOCAL(oparg) = PyStackRef_FromPyObjectSteal(cell);
             _PyFrame_SetStackPointer(frame, stack_pointer);
@@ -10655,31 +10662,14 @@
             _PyFrame_StackPointerValidate(frame);
             PyObject* value_o = _PyMapping_GetOptionalItem2(class_dict, name, &err);
             _PyFrame_StackPointerInvalidate(frame);
-            if (err < 0) {
-                SET_CURRENT_CACHED_VALUES(0);
-                JUMP_TO_ERROR();
-            }
-            if (!value_o) {
-                PyCellObject *cell = (PyCellObject *)PyStackRef_AsPyObjectBorrow(GETLOCAL(oparg));
-                value_o = PyCell_GetRef(cell);
-                if (value_o == NULL) {
-                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
-                    _PyFrame_StackPointerValidate(frame);
-                    _PyEval_FormatExcUnbound(tstate, _PyFrame_GetCode(frame), oparg);
-                    _PyFrame_StackPointerInvalidate(frame);
-                    SET_CURRENT_CACHED_VALUES(0);
-                    JUMP_TO_ERROR();
-                }
-            }
-            else if (PyLazyImport_CheckExact(value_o)) {
+            if (value_o != NULL && PyLazyImport_CheckExact(value_o)) {
                 assert(stack_pointer == _PyFrame_GetStackPointer(frame));
                 _PyFrame_StackPointerValidate(frame);
                 Py_SETREF(value_o, _PyLazyImport_Reify(
                               tstate, value_o, name, class_dict));
                 _PyFrame_StackPointerInvalidate(frame);
                 if (value_o == NULL) {
-                    SET_CURRENT_CACHED_VALUES(0);
-                    JUMP_TO_ERROR();
+                    err = -1;
                 }
             }
             stack_pointer += -1;
@@ -10688,7 +10678,36 @@
             _PyFrame_StackPointerValidate(frame);
             PyStackRef_CLOSE(class_dict_st);
             _PyFrame_StackPointerInvalidate(frame);
-            value = PyStackRef_FromPyObjectSteal(value_o);
+            if (err < 0) {
+                SET_CURRENT_CACHED_VALUES(0);
+                JUMP_TO_ERROR();
+            }
+            if (!value_o) {
+                PyCellObject *cell = (PyCellObject *)PyStackRef_AsPyObjectBorrow(GETLOCAL(oparg));
+                while (cell != NULL) {
+                    value_o = PyCell_GetRef(cell);
+                    if (value_o != NULL) {
+                        break;
+                    }
+                    cell = (PyCellObject *)cell->ob_fallback;
+                }
+                if (value_o == NULL) {
+                    assert(stack_pointer == _PyFrame_GetStackPointer(frame));
+                    _PyFrame_StackPointerValidate(frame);
+                    _PyEval_LoadGlobalStackRef(GLOBALS(), BUILTINS(), name, &value);
+                    _PyFrame_StackPointerInvalidate(frame);
+                    if (PyStackRef_IsNull(value)) {
+                        SET_CURRENT_CACHED_VALUES(0);
+                        JUMP_TO_ERROR();
+                    }
+                }
+                else {
+                    value = PyStackRef_FromPyObjectSteal(value_o);
+                }
+            }
+            else {
+                value = PyStackRef_FromPyObjectSteal(value_o);
+            }
             _tos_cache0 = value;
             _tos_cache1 = PyStackRef_ZERO_BITS;
             _tos_cache2 = PyStackRef_ZERO_BITS;

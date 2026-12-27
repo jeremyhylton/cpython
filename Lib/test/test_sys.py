@@ -1772,7 +1772,7 @@ class SizeofTest(unittest.TestCase):
             def inner():
                 return x
             return inner
-        check(get_cell().__closure__[0], size('P'))
+        check(get_cell().__closure__[0], size('2P'))
         # code
         def check_code_size(a, expected_size):
             self.assertGreaterEqual(sys.getsizeof(a), expected_size)

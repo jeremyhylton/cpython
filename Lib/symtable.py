@@ -5,7 +5,7 @@ from _symtable import (
     USE,
     DEF_GLOBAL,  # noqa: F401
     DEF_NONLOCAL, DEF_LOCAL,
-    DEF_PARAM, DEF_TYPE_PARAM, DEF_FREE_CLASS,
+    DEF_PARAM, DEF_TYPE_PARAM, DEF_FREE_CLASS, DEF_FREE_FALLBACK,
     DEF_IMPORT, DEF_BOUND, DEF_ANNOT,
     DEF_COMP_ITER,
     SCOPE_OFF, SCOPE_MASK,
@@ -232,7 +232,7 @@ class Function(SymbolTable):
         """Return a tuple of free variables in the function.
         """
         if self.__frees is None:
-            is_free = lambda x: _get_scope(x) == FREE
+            is_free = lambda x: _get_scope(x) == FREE and not (x & DEF_FREE_FALLBACK)
             self.__frees = self.__idents_matching(is_free)
         return self.__frees
 
@@ -323,7 +323,7 @@ class Symbol:
         """Return *True* if a referenced symbol is
         not assigned to.
         """
-        return bool(self.__scope == FREE)
+        return bool(self.__scope == FREE and not (self.__flags & DEF_FREE_FALLBACK))
 
     def is_cell(self):
         """Return *True* if the symbol is a cell variable."""

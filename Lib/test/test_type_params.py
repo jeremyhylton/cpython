@@ -683,7 +683,7 @@ class TypeParamsClassScopeTest(unittest.TestCase):
         self.assertIs(X.foo.__type_params__[0].__bound__, float)
         self.assertIs(X.Alias.__value__, float)
 
-    def test_binding_uses_global(self):
+    def test_binding_uses_nonlocal_before_assignment(self):
         ns = run_code("""
             x = "global"
             def outer():
@@ -694,13 +694,18 @@ class TypeParamsClassScopeTest(unittest.TestCase):
                     def meth[T: x](self, arg: x): ...
                     bound = meth.__type_params__[0].__bound__
                     annotation = meth.__annotations__["arg"]
+                    type LateAlias = x
+                    def late_meth[T: x](self, arg: x): ...
                     x = "class"
                 return Cls
         """)
         cls = ns["outer"]()
-        self.assertEqual(cls.val, "global")
-        self.assertEqual(cls.bound, "global")
-        self.assertEqual(cls.annotation, "global")
+        self.assertEqual(cls.val, "nonlocal")
+        self.assertEqual(cls.bound, "nonlocal")
+        self.assertEqual(cls.annotation, "nonlocal")
+        self.assertEqual(cls.LateAlias.__value__, "class")
+        self.assertEqual(cls.late_meth.__type_params__[0].__bound__, "class")
+        self.assertEqual(cls.late_meth.__annotations__["arg"], "class")
 
     def test_no_binding_uses_nonlocal(self):
         ns = run_code("""

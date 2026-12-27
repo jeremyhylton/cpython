@@ -71,6 +71,8 @@ typedef struct {
     PyObject *u_freevars;  /* free variables */
     PyObject *u_fasthidden; /* set of names that are fast-locals only
                                temporarily within an inlined comprehension. */
+    PyObject *u_fallback_freevars; /* set of freevar names that serve only as
+                                      enclosing fallbacks for unbound locals. */
 
     Py_ssize_t u_argcount;        /* number of arguments for block */
     Py_ssize_t u_posonlyargcount;        /* number of positional only arguments for block */

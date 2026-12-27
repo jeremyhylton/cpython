@@ -361,6 +361,7 @@ static void _dump_symtable(PySTEntryObject* ste, PyObject* prefix)
         if (flags & DEF_ANNOT) printf(" DEF_ANNOT");
         if (flags & DEF_COMP_ITER) printf(" DEF_COMP_ITER");
         if (flags & DEF_TYPE_PARAM) printf(" DEF_TYPE_PARAM");
+        if (flags & DEF_FREE_FALLBACK) printf(" DEF_FREE_FALLBACK");
         switch (scope) {
             case LOCAL: printf(" LOCAL"); break;
             case GLOBAL_EXPLICIT: printf(" GLOBAL_EXPLICIT"); break;
@@ -747,12 +748,8 @@ analyze_name(PySTEntryObject *ste, PyObject *scopes, PyObject *name, long flags,
         return 1;
     }
     // If we were passed class_entry (i.e., we're in an ste_can_see_class_scope scope)
-    // and the bound name is in that set, then the name is potentially bound both by
-    // the immediately enclosing class namespace, and also by an outer function namespace.
-    // In that case, we want the runtime name resolution to look at only the class
-    // namespace and the globals (not the namespace providing the bound).
-    // Similarly, if the name is explicitly global in the class namespace (through the
-    // global statement), we want to also treat it as a global in this scope.
+    // and the name is explicitly global in the class namespace (through the
+    // global statement), treat it as global in this scope as well.
     // __classdict__ is the exception: these scopes load it from the cell that
     // the class creates for them, whatever the class body does with that name.
     if (class_entry != NULL && !_PyUnicode_Equal(name, &_Py_ID(__classdict__))) {
@@ -762,10 +759,6 @@ analyze_name(PySTEntryObject *ste, PyObject *scopes, PyObject *name, long flags,
         }
         if (class_flags & DEF_GLOBAL) {
             SET_SCOPE(scopes, name, GLOBAL_EXPLICIT);
-            return 1;
-        }
-        else if ((class_flags & DEF_BOUND) && !(class_flags & DEF_NONLOCAL)) {
-            SET_SCOPE(scopes, name, GLOBAL_IMPLICIT);
             return 1;
         }
     }
@@ -942,6 +935,38 @@ error:
 
 #undef SET_SCOPE
 
+static int
+set_add_alloc(PyObject **set, PyObject *item)
+{
+    if (*set == NULL) {
+        *set = PySet_New(NULL);
+        if (*set == NULL) {
+            return 0;
+        }
+    }
+    return PySet_Add(*set, item) >= 0;
+}
+
+static int
+get_scope_from_dict(PyObject *scopes, PyObject *name, long *scope_out)
+{
+    PyObject *v_scope = NULL;
+    if (PyDict_GetItemRef(scopes, name, &v_scope) < 0) {
+        return 0;
+    }
+    if (v_scope == NULL) {
+        *scope_out = 0;
+        return 1;
+    }
+    long scope = PyLong_AsLong(v_scope);
+    Py_DECREF(v_scope);
+    if (scope == -1 && PyErr_Occurred()) {
+        return 0;
+    }
+    *scope_out = scope;
+    return 1;
+}
+
 /* If a name is defined in free and also in locals, then this block
    provides the binding for the free variable.  The name should be
    marked CELL in this block and removed from the free list.
@@ -951,7 +976,8 @@ error:
 */
 
 static int
-analyze_cells(PyObject *scopes, PyObject *free, PyObject *inlined_cells)
+analyze_cells(PyObject *scopes, PyObject *free, PyObject *inlined_cells,
+              PyObject *fallback_needed)
 {
     PyObject *name, *v, *v_cell;
     int success = 0;
@@ -976,9 +1002,15 @@ analyze_cells(PyObject *scopes, PyObject *free, PyObject *inlined_cells)
             if (contains < 0) {
                 goto error;
             }
-            if (!contains) {
-                continue;
+        }
+        if (!contains && fallback_needed != NULL) {
+            contains = PySet_Contains(fallback_needed, name);
+            if (contains < 0) {
+                goto error;
             }
+        }
+        if (!contains) {
+            continue;
         }
         /* Replace LOCAL with CELL for this name, and remove
            from free. It is safe to replace the value of name
@@ -1024,11 +1056,12 @@ drop_class_free(PySTEntryObject *ste, PyObject *free)
 */
 static int
 update_symbols(PyObject *symbols, PyObject *scopes,
-               PyObject *bound, PyObject *free,
+               PyObject *bound, PyObject *free, PyObject *fallback,
                int classflag)
 {
     PyObject *name = NULL, *itr = NULL;
-    PyObject *v = NULL, *v_scope = NULL, *v_new = NULL, *v_free = NULL;
+    PyObject *v = NULL, *v_scope = NULL, *v_new = NULL;
+    PyObject *v_free = NULL, *v_free_fallback = NULL;
     Py_ssize_t pos = 0;
 
     /* Update scope information for all symbols in this scope */
@@ -1049,6 +1082,15 @@ update_symbols(PyObject *symbols, PyObject *scopes,
         if (scope == -1 && PyErr_Occurred()) {
             return 0;
         }
+        if (fallback != NULL) {
+            int in_fallback = PySet_Contains(fallback, name);
+            if (in_fallback < 0) {
+                return 0;
+            }
+            if (in_fallback) {
+                flags |= DEF_FREE_FALLBACK;
+            }
+        }
         flags |= (scope << SCOPE_OFFSET);
         v_new = PyLong_FromLong(flags);
         if (!v_new)
@@ -1064,10 +1106,16 @@ update_symbols(PyObject *symbols, PyObject *scopes,
     v_free = PyLong_FromLong(FREE << SCOPE_OFFSET);
     if (!v_free)
         return 0;
+    v_free_fallback = PyLong_FromLong((FREE << SCOPE_OFFSET) | DEF_FREE_FALLBACK);
+    if (!v_free_fallback) {
+        Py_DECREF(v_free);
+        return 0;
+    }
 
     itr = PyObject_GetIter(free);
     if (itr == NULL) {
         Py_DECREF(v_free);
+        Py_DECREF(v_free_fallback);
         return 0;
     }
 
@@ -1126,11 +1174,33 @@ update_symbols(PyObject *symbols, PyObject *scopes,
         goto error;
     }
 
+    if (fallback != NULL) {
+        Py_SETREF(itr, PyObject_GetIter(fallback));
+        if (itr == NULL) {
+            goto error;
+        }
+        while ((name = PyIter_Next(itr))) {
+            int contains = PyDict_Contains(symbols, name);
+            if (contains < 0) {
+                goto error;
+            }
+            if (!contains && PyDict_SetItem(symbols, name, v_free_fallback) < 0) {
+                goto error;
+            }
+            Py_DECREF(name);
+        }
+        if (PyErr_Occurred()) {
+            goto error;
+        }
+    }
+
     Py_DECREF(itr);
     Py_DECREF(v_free);
+    Py_DECREF(v_free_fallback);
     return 1;
 error:
     Py_XDECREF(v_free);
+    Py_XDECREF(v_free_fallback);
     Py_XDECREF(itr);
     Py_XDECREF(name);
     return 0;
@@ -1157,18 +1227,154 @@ error:
 */
 
 static int
+analyze_fallback(PySTEntryObject *ste, PyObject *scopes, PyObject *bound,
+                 PyObject *newbound, PyObject *free, PyObject *newfree,
+                 PySTEntryObject *class_entry, PyObject *child_fallback_needed,
+                 PyObject **fallback, PyObject *parent_fallback_needed)
+{
+    PyObject *name, *v, *itr = NULL, *cname = NULL;
+    Py_ssize_t pos = 0;
+
+    if (ste->ste_type == ClassBlock || ste->ste_can_see_class_scope) {
+        int is_class = (ste->ste_type == ClassBlock);
+        while (PyDict_Next(ste->ste_symbols, &pos, &name, &v)) {
+            long flags = PyLong_AsLong(v);
+            if (flags == -1 && PyErr_Occurred()) {
+                return 0;
+            }
+            if ((flags & DEF_COMP_ITER) ||
+                (!is_class && (flags & DEF_TYPE_PARAM)) ||
+                _PyST_IsClassClosureName(name) ||
+                !(flags & USE))
+            {
+                continue;
+            }
+            long scope;
+            if (!get_scope_from_dict(scopes, name, &scope)) {
+                return 0;
+            }
+            if (is_class && scope == LOCAL && (flags & DEF_BOUND)) {
+                int in_bound = PySet_Contains(bound, name);
+                if (in_bound < 0 ||
+                    (in_bound && (!set_add_alloc(fallback, name) ||
+                                  (parent_fallback_needed != NULL &&
+                                   PySet_Add(parent_fallback_needed, name) < 0))))
+                {
+                    return 0;
+                }
+            }
+            else if (scope == FREE) {
+                if (parent_fallback_needed != NULL &&
+                    PySet_Add(parent_fallback_needed, name) < 0)
+                {
+                    return 0;
+                }
+                if (!is_class && class_entry != NULL) {
+                    long cflags = _PyST_GetSymbol(class_entry, name);
+                    if (cflags < 0 ||
+                        ((cflags & DEF_BOUND) && !(cflags & DEF_NONLOCAL) &&
+                         PySet_Discard(free, name) < 0))
+                    {
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    if (PySet_GET_SIZE(child_fallback_needed) == 0) {
+        return 1;
+    }
+    if (ste->ste_type == InlinedComprehensionBlock) {
+        if (parent_fallback_needed != NULL) {
+            PyObject *temp = PyNumber_InPlaceOr(parent_fallback_needed,
+                                                child_fallback_needed);
+            if (!temp) {
+                return 0;
+            }
+            Py_DECREF(temp);
+        }
+        return 1;
+    }
+    itr = PyObject_GetIter(child_fallback_needed);
+    if (!itr) {
+        return 0;
+    }
+    PyObject *check_bound = (ste->ste_type == ClassBlock) ? newbound : bound;
+    while ((cname = PyIter_Next(itr))) {
+        int in_bound = PySet_Contains(check_bound, cname);
+        if (in_bound <= 0) {
+            Py_CLEAR(cname);
+            if (in_bound < 0) {
+                goto error;
+            }
+            continue;
+        }
+        long scope;
+        if (!get_scope_from_dict(scopes, cname, &scope)) {
+            goto error;
+        }
+        int need_fb = 0, fwd = 1;
+        if (scope == CELL) {
+            long cflags = _PyST_GetSymbol(ste, cname);
+            if (cflags < 0) {
+                goto error;
+            }
+            fwd = !(cflags & DEF_TYPE_PARAM);
+            need_fb = fwd;
+        }
+        else if (scope == LOCAL) {
+            need_fb = 1;
+        }
+        else if (scope == FREE || scope == 0) {
+            long fflags = (scope == FREE) ? _PyST_GetSymbol(ste, cname) : 0;
+            int in_nf = (fflags >= 0) ? PySet_Contains(newfree, cname) : -1;
+            if (fflags < 0 || in_nf < 0) {
+                goto error;
+            }
+            need_fb = !in_nf && !(fflags & (USE | DEF_NONLOCAL));
+        }
+        else if (ste->ste_type == ClassBlock) {
+            int in_nf = PySet_Contains(newfree, cname);
+            if (in_nf < 0) {
+                goto error;
+            }
+            need_fb = !in_nf;
+        }
+        else {
+            fwd = 0;
+        }
+        if ((need_fb && !set_add_alloc(fallback, cname)) ||
+            (fwd && parent_fallback_needed != NULL &&
+             PySet_Add(parent_fallback_needed, cname) < 0))
+        {
+            goto error;
+        }
+        Py_CLEAR(cname);
+    }
+    Py_DECREF(itr);
+    return !PyErr_Occurred();
+error:
+    Py_XDECREF(cname);
+    Py_XDECREF(itr);
+    return 0;
+}
+
+static int
 analyze_child_block(PySTEntryObject *entry, PyObject *bound, PyObject *free,
                     PyObject *global, PyObject *type_params,
                     PySTEntryObject *class_entry, PyObject **child_free,
-                    PyObject *parent_inlined_cells);
+                    PyObject *parent_inlined_cells,
+                    PyObject **child_fallback);
 
 static int
 analyze_block(PySTEntryObject *ste, PyObject *bound, PyObject *free,
               PyObject *global, PyObject *type_params,
-              PySTEntryObject *class_entry, PyObject *parent_inlined_cells)
+              PySTEntryObject *class_entry, PyObject *parent_inlined_cells,
+              PyObject *parent_fallback_needed)
 {
     PyObject *name, *v, *local = NULL, *scopes = NULL, *newbound = NULL;
     PyObject *newglobal = NULL, *newfree = NULL, *inlined_cells = NULL;
+    PyObject *fallback = NULL, *child_fallback_needed = NULL;
     PyObject *temp;
     int success = 0;
     Py_ssize_t i, pos = 0;
@@ -1178,6 +1384,9 @@ analyze_block(PySTEntryObject *ste, PyObject *bound, PyObject *free,
         goto error;
     scopes = PyDict_New();  /* collect scopes defined for each name */
     if (!scopes)
+        goto error;
+    child_fallback_needed = PySet_New(NULL);
+    if (!child_fallback_needed)
         goto error;
 
     /* Allocate new global, bound and free variable sets.  These
@@ -1279,6 +1488,7 @@ analyze_block(PySTEntryObject *ste, PyObject *bound, PyObject *free,
     */
     for (i = 0; i < PyList_GET_SIZE(ste->ste_children); ++i) {
         PyObject *child_free = NULL;
+        PyObject *child_fallback = NULL;
         PyObject *c = PyList_GET_ITEM(ste->ste_children, i);
         PySTEntryObject* entry;
         assert(c && PySTEntry_Check(c));
@@ -1299,9 +1509,19 @@ analyze_block(PySTEntryObject *ste, PyObject *bound, PyObject *free,
         // a cell unless a real nested unit needs one.
         if (!analyze_child_block(entry, newbound, newfree, newglobal,
                                  type_params, new_class_entry, &child_free,
-                                 inlined_cells))
+                                 inlined_cells, &child_fallback))
         {
+            Py_XDECREF(child_fallback);
             goto error;
+        }
+        if (child_fallback != NULL) {
+            temp = PyNumber_InPlaceOr(child_fallback_needed, child_fallback);
+            Py_DECREF(child_fallback);
+            if (!temp) {
+                Py_DECREF(child_free);
+                goto error;
+            }
+            Py_DECREF(temp);
         }
         if (entry->ste_type == InlinedComprehensionBlock) {
             if (!finalize_inlined_comprehension(ste, entry, child_free, newfree,
@@ -1337,14 +1557,29 @@ analyze_block(PySTEntryObject *ste, PyObject *bound, PyObject *free,
     }
 
     /* Check if any local variables must be converted to cell variables */
-    if (ste_uses_fast_locals(ste) && !analyze_cells(scopes, newfree, inlined_cells)) {
+    if (ste_uses_fast_locals(ste) &&
+        !analyze_cells(scopes, newfree, inlined_cells, child_fallback_needed))
+    {
         goto error;
     }
     else if (ste->ste_type == ClassBlock && !drop_class_free(ste, newfree)) {
         goto error;
     }
+
+    /* PEP 840 Approach 3: class namespaces (ClassBlock and
+     * ste_can_see_class_scope units) fall back to enclosing scopes on unbound
+     * reads, chaining cell->ob_fallback through enclosing functions as needed.
+     */
+    if (bound != NULL &&
+        !analyze_fallback(ste, scopes, bound, newbound, free, newfree,
+                          class_entry, child_fallback_needed, &fallback,
+                          parent_fallback_needed))
+    {
+        goto error;
+    }
+
     /* Records the results of the analysis in the symbol table entry */
-    if (!update_symbols(ste->ste_symbols, scopes, bound, newfree,
+    if (!update_symbols(ste->ste_symbols, scopes, bound, newfree, fallback,
                         (ste->ste_type == ClassBlock) || ste->ste_can_see_class_scope))
         goto error;
     temp = PyNumber_InPlaceOr(free, newfree);
@@ -1369,6 +1604,8 @@ analyze_block(PySTEntryObject *ste, PyObject *bound, PyObject *free,
     Py_XDECREF(newglobal);
     Py_XDECREF(newfree);
     Py_XDECREF(inlined_cells);
+    Py_XDECREF(fallback);
+    Py_XDECREF(child_fallback_needed);
     if (!success)
         assert(PyErr_Occurred());
     return success;
@@ -1378,10 +1615,11 @@ static int
 analyze_child_block(PySTEntryObject *entry, PyObject *bound, PyObject *free,
                     PyObject *global, PyObject *type_params,
                     PySTEntryObject *class_entry, PyObject** child_free,
-                    PyObject *parent_inlined_cells)
+                    PyObject *parent_inlined_cells,
+                    PyObject **child_fallback)
 {
     PyObject *temp_bound = NULL, *temp_global = NULL, *temp_free = NULL;
-    PyObject *temp_type_params = NULL;
+    PyObject *temp_type_params = NULL, *temp_fallback = NULL;
 
     /* Copy the bound/global/free sets.
 
@@ -1402,11 +1640,16 @@ analyze_child_block(PySTEntryObject *entry, PyObject *bound, PyObject *free,
     temp_type_params = PySet_New(type_params);
     if (!temp_type_params)
         goto error;
+    temp_fallback = PySet_New(NULL);
+    if (!temp_fallback)
+        goto error;
 
     if (!analyze_block(entry, temp_bound, temp_free, temp_global,
-                       temp_type_params, class_entry, parent_inlined_cells))
+                       temp_type_params, class_entry, parent_inlined_cells,
+                       temp_fallback))
         goto error;
     *child_free = temp_free;
+    *child_fallback = temp_fallback;
     Py_DECREF(temp_bound);
     Py_DECREF(temp_global);
     Py_DECREF(temp_type_params);
@@ -1416,6 +1659,7 @@ analyze_child_block(PySTEntryObject *entry, PyObject *bound, PyObject *free,
     Py_XDECREF(temp_free);
     Py_XDECREF(temp_global);
     Py_XDECREF(temp_type_params);
+    Py_XDECREF(temp_fallback);
     return 0;
 }
 
@@ -1439,7 +1683,7 @@ symtable_analyze(struct symtable *st)
         Py_DECREF(global);
         return 0;
     }
-    r = analyze_block(st->st_top, NULL, free, global, type_params, NULL, NULL);
+    r = analyze_block(st->st_top, NULL, free, global, type_params, NULL, NULL, NULL);
     Py_DECREF(free);
     Py_DECREF(global);
     Py_DECREF(type_params);

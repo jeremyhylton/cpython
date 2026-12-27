@@ -22,6 +22,7 @@ PyCell_New(PyObject *obj)
     if (op == NULL)
         return NULL;
     op->ob_ref = Py_XNewRef(obj);
+    op->ob_fallback = NULL;
 
     _PyObject_GC_TRACK(op);
     return (PyObject *)op;
@@ -78,6 +79,7 @@ cell_dealloc(PyObject *self)
     PyCellObject *op = _PyCell_CAST(self);
     _PyObject_GC_UNTRACK(op);
     Py_XDECREF(op->ob_ref);
+    Py_XDECREF(op->ob_fallback);
     PyObject_GC_Del(op);
 }
 
@@ -131,6 +133,7 @@ cell_traverse(PyObject *self, visitproc visit, void *arg)
 {
     PyCellObject *op = _PyCell_CAST(self);
     Py_VISIT(op->ob_ref);
+    Py_VISIT(op->ob_fallback);
     return 0;
 }
 
@@ -139,6 +142,7 @@ cell_clear(PyObject *self)
 {
     PyCellObject *op = _PyCell_CAST(self);
     Py_CLEAR(op->ob_ref);
+    Py_CLEAR(op->ob_fallback);
     return 0;
 }
 

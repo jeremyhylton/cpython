@@ -11,6 +11,8 @@ typedef struct {
     PyObject_HEAD
     /* Content of the cell or NULL when empty */
     PyObject *ob_ref;
+    /* Optional enclosing fallback cell or NULL (PEP 840 Approach 3) */
+    PyObject *ob_fallback;
 } PyCellObject;
 
 PyAPI_DATA(PyTypeObject) PyCell_Type;

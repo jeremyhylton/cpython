@@ -3752,6 +3752,44 @@ _PyEval_LoadGlobalStackRef(PyObject *globals, PyObject *builtins, PyObject *name
     }
 }
 
+static PyCellObject *
+lookup_freevar_cell(_PyInterpreterFrame *frame, PyCodeObject *co, PyObject *name,
+                    int require_fallback_flag)
+{
+    if (co->co_nfreevars == 0) {
+        return NULL;
+    }
+    int firstfree = co->co_nlocalsplus - co->co_nfreevars;
+    for (int i = firstfree; i < co->co_nlocalsplus; i++) {
+        if (require_fallback_flag &&
+            !(_PyLocals_GetKind(co->co_localspluskinds, i) & CO_FAST_FALLBACK))
+        {
+            continue;
+        }
+        PyObject *freename = PyTuple_GET_ITEM(co->co_localsplusnames, i);
+        if (freename == name || _PyUnicode_Equal(freename, name)) {
+            PyObject *cell_obj = PyStackRef_AsPyObjectBorrow(frame->localsplus[i]);
+            if (cell_obj != NULL && PyCell_Check(cell_obj)) {
+                return (PyCellObject *)cell_obj;
+            }
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+void
+_PyEval_LinkCellFallback(_PyInterpreterFrame *frame, PyCodeObject *co,
+                         int oparg, PyCellObject *cell)
+{
+    PyObject *name = PyTuple_GET_ITEM(co->co_localsplusnames, oparg);
+    PyCellObject *fb = lookup_freevar_cell(frame, co, name, 1);
+    if (fb != NULL) {
+        assert(cell->ob_fallback == NULL);
+        cell->ob_fallback = Py_NewRef((PyObject *)fb);
+    }
+}
+
 PyObject *
 _PyEval_GetAwaitable(PyObject *iterable, int oparg)
 {
@@ -3791,6 +3829,15 @@ _PyEval_LoadName(PyThreadState *tstate, _PyInterpreterFrame *frame, PyObject *na
     }
     if (value != NULL) {
         goto found;
+    }
+    PyCodeObject *co = _PyFrame_GetCode(frame);
+    PyCellObject *cell = lookup_freevar_cell(frame, co, name, 1);
+    while (cell != NULL) {
+        value = PyCell_GetRef(cell);
+        if (value != NULL) {
+            return value;
+        }
+        cell = (PyCellObject *)cell->ob_fallback;
     }
     namespace = frame->f_globals;
     if (PyDict_GetItemRef(namespace, name, &value) < 0) {

@@ -129,6 +129,10 @@ framelocalsproxy_getval(_PyInterpreterFrame *frame, PyCodeObject *co, int i)
     _PyStackRef *fast = _PyFrame_GetLocalsArray(frame);
     _PyLocals_Kind kind = _PyLocals_GetKind(co->co_localspluskinds, i);
 
+    if (kind & CO_FAST_FALLBACK) {
+        return NULL;
+    }
+
     PyObject *value = PyStackRef_AsPyObjectBorrow(fast[i]);
     PyObject *cell = NULL;
 
@@ -136,7 +140,7 @@ framelocalsproxy_getval(_PyInterpreterFrame *frame, PyCodeObject *co, int i)
         return NULL;
     }
 
-    if (kind == CO_FAST_FREE || kind & CO_FAST_CELL) {
+    if ((kind & CO_FAST_FREE) || (kind & CO_FAST_CELL)) {
         // The cell was set when the frame was created from
         // the function's closure.
         // GH-128396: With PEP 709, it's possible to have a fast variable in
@@ -221,6 +225,9 @@ framelocalsproxy_getkeyindex(PyFrameObject *frame, PyObject *key, bool read, PyO
     // We do 2 loops here because it's highly possible the key is interned
     // and we can do a pointer comparison.
     for (int i = 0; i < co->co_nlocalsplus; i++) {
+        if (_PyLocals_GetKind(co->co_localspluskinds, i) & CO_FAST_FALLBACK) {
+            continue;
+        }
         PyObject *name = PyTuple_GET_ITEM(co->co_localsplusnames, i);
         if (name == key) {
             if (read) {
@@ -252,6 +259,9 @@ framelocalsproxy_getkeyindex(PyFrameObject *frame, PyObject *key, bool read, PyO
     // This is unlikely, but we need to make sure. This means the key
     // is not interned.
     for (int i = 0; i < co->co_nlocalsplus; i++) {
+        if (_PyLocals_GetKind(co->co_localspluskinds, i) & CO_FAST_FALLBACK) {
+            continue;
+        }
         PyObject *name = PyTuple_GET_ITEM(co->co_localsplusnames, i);
         Py_hash_t name_hash = PyObject_Hash(name);
         assert(name_hash != -1);  // keys are exact unicode
@@ -362,7 +372,7 @@ framelocalsproxy_setfast_lock_held(PyFrameObject *frame, int i,
     _PyLocals_Kind kind = _PyLocals_GetKind(co->co_localspluskinds, i);
     _PyStackRef oldvalue = fast[i];
     PyObject *cell = NULL;
-    if (kind == CO_FAST_FREE) {
+    if (kind & CO_FAST_FREE) {
         // The cell was set when the frame was created from
         // the function's closure, unless the frame has been cleared.
         assert(PyStackRef_IsNull(oldvalue) || PyCell_Check(PyStackRef_AsPyObjectBorrow(oldvalue)));
@@ -805,6 +815,9 @@ framelocalsproxy_items_lock_held(PyFrameObject *frame)
     }
 
     for (int i = 0; i < co->co_nlocalsplus; i++) {
+        if (_PyLocals_GetKind(co->co_localspluskinds, i) & CO_FAST_FALLBACK) {
+            continue;
+        }
         PyObject *name = PyTuple_GET_ITEM(co->co_localsplusnames, i);
         PyObject *value = framelocalsproxy_getval(frame->f_frame, co, i);
 
@@ -2427,7 +2440,9 @@ frame_get_var(_PyInterpreterFrame *frame, PyCodeObject *co, int i,
        We don't want to accidentally copy free variables
        into the locals dict used by the class.
     */
-    if (kind & CO_FAST_FREE && !(co->co_flags & CO_OPTIMIZED)) {
+    if ((kind & CO_FAST_FREE && !(co->co_flags & CO_OPTIMIZED)) ||
+        (kind & CO_FAST_FALLBACK))
+    {
         return 0;
     }
 
@@ -2496,6 +2511,9 @@ PyUnstable_InterpreterFrame_GetLocal(_PyInterpreterFrame *frame,
     if ((co->co_flags & CO_OPTIMIZED)
          && PyStackRef_FunctionCheck(frame->f_funcobj))
     {
+        if (_PyLocals_GetKind(co->co_localspluskinds, (int)index) & CO_FAST_FALLBACK) {
+            return 0;
+        }
         PyFunctionObject *func = _PyFrame_GetFunction(frame);
         PyObject *closure = PyFunction_GET_CLOSURE(func);
         // Strong ref in case PyCell_GetRef() blocks and detaches the thread.

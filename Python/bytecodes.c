@@ -2350,6 +2350,10 @@ dummy_func(
             if (cell == NULL) {
                 ERROR_NO_POP();
             }
+            PyCodeObject *co = _PyFrame_GetCode(frame);
+            if (co->co_nfreevars > 0) {
+                _PyEval_LinkCellFallback(frame, co, oparg, (PyCellObject *)cell);
+            }
             _PyStackRef tmp = GETLOCAL(oparg);
             GETLOCAL(oparg) = PyStackRef_FromPyObjectSteal(cell);
             PyStackRef_XCLOSE(tmp);
@@ -2364,26 +2368,35 @@ dummy_func(
             name = PyTuple_GET_ITEM(_PyFrame_GetCode(frame)->co_localsplusnames, oparg);
             int err;
             PyObject* value_o = _PyMapping_GetOptionalItem2(class_dict, name, &err);
-            if (err < 0) {
-                ERROR_NO_POP();
-            }
-            if (!value_o) {
-                PyCellObject *cell = (PyCellObject *)PyStackRef_AsPyObjectBorrow(GETLOCAL(oparg));
-                value_o = PyCell_GetRef(cell);
-                if (value_o == NULL) {
-                    _PyEval_FormatExcUnbound(tstate, _PyFrame_GetCode(frame), oparg);
-                    ERROR_NO_POP();
-                }
-            }
-            else if (PyLazyImport_CheckExact(value_o)) {
+            if (value_o != NULL && PyLazyImport_CheckExact(value_o)) {
                 Py_SETREF(value_o, _PyLazyImport_Reify(
                     tstate, value_o, name, class_dict));
                 if (value_o == NULL) {
-                    ERROR_NO_POP();
+                    err = -1;
                 }
             }
             PyStackRef_CLOSE(class_dict_st);
-            value = PyStackRef_FromPyObjectSteal(value_o);
+            ERROR_IF(err < 0);
+            if (!value_o) {
+                PyCellObject *cell = (PyCellObject *)PyStackRef_AsPyObjectBorrow(GETLOCAL(oparg));
+                while (cell != NULL) {
+                    value_o = PyCell_GetRef(cell);
+                    if (value_o != NULL) {
+                        break;
+                    }
+                    cell = (PyCellObject *)cell->ob_fallback;
+                }
+                if (value_o == NULL) {
+                    _PyEval_LoadGlobalStackRef(GLOBALS(), BUILTINS(), name, &value);
+                    ERROR_IF(PyStackRef_IsNull(value));
+                }
+                else {
+                    value = PyStackRef_FromPyObjectSteal(value_o);
+                }
+            }
+            else {
+                value = PyStackRef_FromPyObjectSteal(value_o);
+            }
         }
 
         inst(LOAD_DEREF, ( -- value)) {

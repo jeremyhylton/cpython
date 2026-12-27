@@ -197,6 +197,7 @@ compiler_unit_free(struct compiler_unit *u)
     Py_CLEAR(u->u_metadata.u_freevars);
     Py_CLEAR(u->u_metadata.u_cellvars);
     Py_CLEAR(u->u_metadata.u_fasthidden);
+    Py_CLEAR(u->u_metadata.u_fallback_freevars);
     Py_CLEAR(u->u_private);
     Py_CLEAR(u->u_static_attributes);
     Py_CLEAR(u->u_deferred_annotations);
@@ -739,11 +740,38 @@ _PyCompile_EnterScope(compiler *c, identifier name, int scope_type,
         }
     }
 
-    u->u_metadata.u_freevars = dictbytype(u->u_ste->ste_symbols, FREE, DEF_FREE_CLASS,
-                               PyDict_GET_SIZE(u->u_metadata.u_cellvars));
+    u->u_metadata.u_freevars = dictbytype(u->u_ste->ste_symbols, FREE,
+                                          DEF_FREE_CLASS | DEF_FREE_FALLBACK,
+                                          PyDict_GET_SIZE(u->u_metadata.u_cellvars));
     if (!u->u_metadata.u_freevars) {
         compiler_unit_free(u);
         return ERROR;
+    }
+
+    u->u_metadata.u_fallback_freevars = NULL;
+    {
+        Py_ssize_t fpos = 0;
+        PyObject *fk, *fv;
+        while (PyDict_Next(u->u_ste->ste_symbols, &fpos, &fk, &fv)) {
+            long flags = PyLong_AsLong(fv);
+            if (flags == -1 && PyErr_Occurred()) {
+                compiler_unit_free(u);
+                return ERROR;
+            }
+            if (flags & DEF_FREE_FALLBACK) {
+                if (u->u_metadata.u_fallback_freevars == NULL) {
+                    u->u_metadata.u_fallback_freevars = PySet_New(NULL);
+                    if (!u->u_metadata.u_fallback_freevars) {
+                        compiler_unit_free(u);
+                        return ERROR;
+                    }
+                }
+                if (PySet_Add(u->u_metadata.u_fallback_freevars, fk) < 0) {
+                    compiler_unit_free(u);
+                    return ERROR;
+                }
+            }
+        }
     }
 
     if (scope_type == COMPILE_SCOPE_MODULE || scope_type == COMPILE_SCOPE_CLASS) {
