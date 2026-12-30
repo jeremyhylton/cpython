@@ -1,0 +1,2 @@
+Fix a :exc:`SystemError` when a bound, constraint, or default of a generic
+class type parameter references a later private type parameter of the class.

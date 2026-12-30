@@ -270,6 +270,7 @@ static int symtable_exit_block(struct symtable *st);
 static int symtable_visit_stmt(struct symtable *st, stmt_ty s);
 static int symtable_visit_expr(struct symtable *st, expr_ty s);
 static int symtable_visit_type_param(struct symtable *st, type_param_ty s);
+static int symtable_visit_type_params(struct symtable *st, asdl_type_param_seq *type_params);
 static int symtable_visit_genexp(struct symtable *st, expr_ty s);
 static int symtable_visit_listcomp(struct symtable *st, expr_ty s);
 static int symtable_visit_setcomp(struct symtable *st, expr_ty s);
@@ -1952,7 +1953,9 @@ symtable_visit_stmt(struct symtable *st, stmt_ty s)
                     LOCATION(s))) {
                 return 0;
             }
-            VISIT_SEQ(st, type_param, s->v.FunctionDef.type_params);
+            if (!symtable_visit_type_params(st, s->v.FunctionDef.type_params)) {
+                return 0;
+            }
         }
         PySTEntryObject *new_ste = ste_new(st, s->v.FunctionDef.name, FunctionBlock, (void *)s,
                                            LOCATION(s));
@@ -2006,7 +2009,9 @@ symtable_visit_stmt(struct symtable *st, stmt_ty s)
             if (!st->st_cur->ste_mangled_names) {
                 return 0;
             }
-            VISIT_SEQ(st, type_param, s->v.ClassDef.type_params);
+            if (!symtable_visit_type_params(st, s->v.ClassDef.type_params)) {
+                return 0;
+            }
         }
         VISIT_SEQ(st, expr, s->v.ClassDef.bases);
         if (!check_keywords(st, s->v.ClassDef.keywords)) {
@@ -2058,7 +2063,9 @@ symtable_visit_stmt(struct symtable *st, stmt_ty s)
                     LOCATION(s))) {
                 return 0;
             }
-            VISIT_SEQ(st, type_param, s->v.TypeAlias.type_params);
+            if (!symtable_visit_type_params(st, s->v.TypeAlias.type_params)) {
+                return 0;
+            }
         }
         if (!symtable_enter_block(st, name, TypeAliasBlock,
                                   (void *)s, LOCATION(s))) {
@@ -2341,7 +2348,9 @@ symtable_visit_stmt(struct symtable *st, stmt_ty s)
                     LOCATION(s))) {
                 return 0;
             }
-            VISIT_SEQ(st, type_param, s->v.AsyncFunctionDef.type_params);
+            if (!symtable_visit_type_params(st, s->v.AsyncFunctionDef.type_params)) {
+                return 0;
+            }
         }
         PySTEntryObject *new_ste = ste_new(st, s->v.FunctionDef.name, FunctionBlock, (void *)s,
                                            LOCATION(s));
@@ -2721,19 +2730,6 @@ symtable_visit_type_param_bound_or_default(
     struct symtable *st, expr_ty e, identifier name,
     type_param_ty tp, const char *ste_scope_info)
 {
-    if (_PyUnicode_Equal(name, &_Py_ID(__classdict__))) {
-
-        PyObject *error_msg = PyUnicode_FromFormat("reserved name '%U' cannot be "
-                                                   "used for type parameter", name);
-        if (error_msg == NULL) {
-            return 0;
-        }
-        PyErr_SetObject(PyExc_SyntaxError, error_msg);
-        Py_DECREF(error_msg);
-        SET_ERROR_LOCATION(st->st_filename, LOCATION(tp));
-        return 0;
-    }
-
     if (e) {
         int is_in_class = st->st_cur->ste_can_see_class_scope;
         if (!symtable_enter_block(st, name, TypeVariableBlock, (void *)tp, LOCATION(e))) {
@@ -2761,10 +2757,7 @@ symtable_visit_type_param(struct symtable *st, type_param_ty tp)
 {
     ENTER_RECURSIVE();
     switch(tp->kind) {
-    case TypeVar_kind:
-        if (!symtable_add_def(st, tp->v.TypeVar.name, DEF_TYPE_PARAM | DEF_LOCAL, LOCATION(tp)))
-            return 0;
-
+    case TypeVar_kind: {
         const char *ste_scope_info = NULL;
         const expr_ty bound = tp->v.TypeVar.bound;
         if (bound != NULL) {
@@ -2787,21 +2780,14 @@ symtable_visit_type_param(struct symtable *st, type_param_ty tp)
             return 0;
         }
         break;
+    }
     case TypeVarTuple_kind:
-        if (!symtable_add_def(st, tp->v.TypeVarTuple.name, DEF_TYPE_PARAM | DEF_LOCAL, LOCATION(tp))) {
-            return 0;
-        }
-
         if (!symtable_visit_type_param_bound_or_default(st, tp->v.TypeVarTuple.default_value, tp->v.TypeVarTuple.name,
                                                         tp, "a TypeVarTuple default")) {
             return 0;
         }
         break;
     case ParamSpec_kind:
-        if (!symtable_add_def(st, tp->v.ParamSpec.name, DEF_TYPE_PARAM | DEF_LOCAL, LOCATION(tp))) {
-            return 0;
-        }
-
         if (!symtable_visit_type_param_bound_or_default(st, tp->v.ParamSpec.default_value, tp->v.ParamSpec.name,
                                                         tp, "a ParamSpec default")) {
             return 0;
@@ -2809,6 +2795,47 @@ symtable_visit_type_param(struct symtable *st, type_param_ty tp)
         break;
     }
     LEAVE_RECURSIVE();
+    return 1;
+}
+
+/* Define all type parameter names before visiting bounds and defaults so
+ * ste_mangled_names includes later parameters for forward references.
+ */
+static int
+symtable_visit_type_params(struct symtable *st, asdl_type_param_seq *type_params)
+{
+    for (Py_ssize_t i = 0; i < asdl_seq_LEN(type_params); i++) {
+        type_param_ty tp = (type_param_ty)asdl_seq_GET(type_params, i);
+        identifier name;
+        switch (tp->kind) {
+        case TypeVar_kind:
+            name = tp->v.TypeVar.name;
+            break;
+        case TypeVarTuple_kind:
+            name = tp->v.TypeVarTuple.name;
+            break;
+        case ParamSpec_kind:
+            name = tp->v.ParamSpec.name;
+            break;
+        default:
+            Py_UNREACHABLE();
+        }
+        if (_PyUnicode_Equal(name, &_Py_ID(__classdict__))) {
+            PyObject *error_msg = PyUnicode_FromFormat(
+                "reserved name '%U' cannot be used for type parameter", name);
+            if (error_msg == NULL) {
+                return 0;
+            }
+            PyErr_SetObject(PyExc_SyntaxError, error_msg);
+            Py_DECREF(error_msg);
+            SET_ERROR_LOCATION(st->st_filename, LOCATION(tp));
+            return 0;
+        }
+        if (!symtable_add_def(st, name, DEF_TYPE_PARAM | DEF_LOCAL, LOCATION(tp))) {
+            return 0;
+        }
+    }
+    VISIT_SEQ(st, type_param, type_params);
     return 1;
 }
 

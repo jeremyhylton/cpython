@@ -882,6 +882,128 @@ class TypeParamsManglingTest(unittest.TestCase):
         self.assertEqual(Derived.__bases__, (ns["__Base"], Generic))
         self.assertEqual(Derived.kwargs, {"__kwarg": 1})
 
+    def test_mangled_type_params_forward_and_backward_refs(self):
+        ns = run_code("""
+            from test.test_type_params import make_base
+
+            __U = "global"
+            _ForwardBound__U = "mangled_global"
+
+            class BackwardDefault[__T, __U=__T]:
+                pass
+
+            class ForwardBound[__T: __U, __U]:
+                pass
+
+            class ForwardConstraint[__T: (__U, int), __U]:
+                pass
+
+            class ForwardDefault[__T=__U, __U=int]:
+                pass
+
+            class ForwardParamSpec[**__P=[__T], __T=int]:
+                pass
+
+            class ForwardTypeVarTuple[__T=__Ts, *__Ts=*tuple[int]]:
+                pass
+
+            class ForwardBoundTypeVarTuple[__T: __Ts, *__Ts]:
+                pass
+
+            class ForwardScopes[__T: (lambda: __U), __U: [__V for _ in (1,)], __V]:
+                pass
+
+            class SelfRef[__T: __T]:
+                pass
+
+            class ForwardWithBases[__T: __U, __U](make_base(__T), make_base(__U)):
+                params = (__T, __U)
+
+            class Outer:
+                __U = "outer"
+
+                class Inner[__T: __U, __U]:
+                    def m[__S: __V, __V](self):
+                        pass
+
+                    type A[__S: __V, __V] = __S
+
+                def make_method_with_forward_ref(self):
+                    __U = "local"
+                    class Local[__T: __U, __U]:
+                        pass
+                    return Local
+
+            class OuterGen[A]:
+                class InnerGen[__T: tuple[__U, A], __U]:
+                    pass
+
+            class UndefinedPrivateRef[__T: __Missing]:
+                pass
+        """)
+
+        T_back, U_back = ns["BackwardDefault"].__type_params__
+        self.assertIs(U_back.__default__, T_back)
+
+        T_fwd, U_fwd = ns["ForwardBound"].__type_params__
+        self.assertEqual(T_fwd.__name__, "__T")
+        self.assertEqual(U_fwd.__name__, "__U")
+        self.assertIs(T_fwd.__bound__, U_fwd)
+
+        T_con, U_con = ns["ForwardConstraint"].__type_params__
+        self.assertEqual(T_con.__constraints__, (U_con, int))
+
+        T_def, U_def = ns["ForwardDefault"].__type_params__
+        self.assertIs(T_def.__default__, U_def)
+        self.assertIs(U_def.__default__, int)
+
+        P_fwd, T_ps = ns["ForwardParamSpec"].__type_params__
+        self.assertEqual(P_fwd.__default__, [T_ps])
+
+        T_tvt, Ts_fwd = ns["ForwardTypeVarTuple"].__type_params__
+        self.assertIs(T_tvt.__default__, Ts_fwd)
+        self.assertEqual(Ts_fwd.__default__, *tuple[int])
+
+        T_btvt, Ts_btvt = ns["ForwardBoundTypeVarTuple"].__type_params__
+        self.assertIs(T_btvt.__bound__, Ts_btvt)
+
+        T_sc, U_sc, V_sc = ns["ForwardScopes"].__type_params__
+        self.assertIs(T_sc.__bound__(), U_sc)
+        self.assertEqual(U_sc.__bound__, [V_sc])
+
+        T_self, = ns["SelfRef"].__type_params__
+        self.assertIs(T_self.__bound__, T_self)
+
+        WithBases = ns["ForwardWithBases"]
+        T_wb, U_wb = WithBases.__type_params__
+        self.assertIs(T_wb.__bound__, U_wb)
+        self.assertIs(WithBases.__bases__[0].__arg__, T_wb)
+        self.assertIs(WithBases.__bases__[1].__arg__, U_wb)
+        self.assertEqual(WithBases.params, (T_wb, U_wb))
+
+        Outer = ns["Outer"]
+        Inner = Outer.Inner
+        T_in, U_in = Inner.__type_params__
+        self.assertIs(T_in.__bound__, U_in)
+
+        S_m, V_m = Inner.m.__type_params__
+        self.assertIs(S_m.__bound__, V_m)
+
+        S_a, V_a = Inner.A.__type_params__
+        self.assertIs(S_a.__bound__, V_a)
+
+        Local = Outer().make_method_with_forward_ref()
+        T_loc, U_loc = Local.__type_params__
+        self.assertIs(T_loc.__bound__, U_loc)
+
+        OuterGen = ns["OuterGen"]
+        A_og, = OuterGen.__type_params__
+        T_ig, U_ig = OuterGen.InnerGen.__type_params__
+        self.assertEqual(T_ig.__bound__, tuple[U_ig, A_og])
+
+        with self.assertRaises(NameError):
+            ns["UndefinedPrivateRef"].__type_params__[0].__bound__
+
     def test_no_mangling_in_nested_scopes(self):
         ns = run_code("""
             from test.test_type_params import make_base
